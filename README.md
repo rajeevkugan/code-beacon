@@ -1,0 +1,101 @@
+# Code Beacon
+
+A small always-on-top panel for the Claude desktop app's **Code** tab. It floats above your other windows
+and shows every Code chat at a glance, so you don't have to scroll the sidebar to find what's finished.
+
+Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
+
+## What it does
+
+**Chats tab**
+- ⚡ **Running now**: chats that are working, with a progress bar and an estimate of time left.
+- 🔔 **Pending action**: chats waiting on you (a question, a plan to approve, a button to click).
+- ✅ **Last 10 completed**: finished chats, with a "NEW" dot on ones you haven't opened yet.
+- Each card shows how long the last request took, tokens used, tools and files touched. Click a card to open that chat.
+- 🧠 **Smart context** on a card builds a short brief of that whole chat, copies it, and opens a new Code session with
+  the brief already typed in (not sent). Pick a different model, press Enter, and it carries on with far fewer tokens
+  than dragging the full history along.
+
+**Performance (the gauge icon in the header)**
+- Hover it for a live look at your Mac: CPU and memory with a short history graph, swap, disk space, memory pressure,
+  and thermal state. The icon carries a small green, amber or red dot so you can tell at a glance.
+- It also shows what Claude is costing you: how many Code sessions are running and their combined CPU and memory.
+- A top-processes list (by CPU or memory) shows what else is busy. Click the icon, or the pin in the card, to keep it open.
+
+**Storage tab**
+- Shows how much disk your project folders use, by chat or by folder.
+- Tap a folder to see what's inside; magnifier = show in Finder, trash = move to Trash (you confirm first).
+- 🧹 **Smart clean** finds old test renders and rebuildable cache (node_modules and similar) and keeps the final
+  versions. You review a checklist before anything is moved. Everything goes to the Trash, so it is undoable.
+- **Keeps your finals.** Before a project folder is trashed, Code Beacon looks for its final render and cover (the files
+  in a `batch` delivery folder, anything named "final", or the newest render in `out`). It offers to copy them to
+  Desktop › Code Beacon Finals › <readable name, e.g. gta6-purple-mclaren> first, checks every copy, then moves everything else to the Trash.
+
+**Layout**
+- A free-floating window: drag it by the header and leave it anywhere. It remembers where you put it, and you can
+  resize its height from the bottom edge. The header button shrinks it to a small pill of status dots.
+- Or dock it to the left or right edge of the screen. Docked, it can auto-hide to a slim strip of status dots and
+  flies out when you hover over it.
+
+## Install (about a minute)
+
+Needs macOS 13 or newer and the Claude desktop app. Works on Apple silicon and Intel. On macOS 26 and newer the panel uses Apple's Liquid Glass; on older versions it uses the standard translucent material.
+
+1. Unzip the folder anywhere (Downloads is fine).
+2. Open **Terminal**, type `cd ` (with a space), drag the unzipped `CodeBeacon` folder into the Terminal window, press Enter.
+3. Run:
+
+```
+./install.sh
+```
+
+That's it. The panel appears at the top right of your screen (drag it wherever you like), and it starts automatically every time you log in.
+
+If macOS says it can't verify the app, either run the install again from Terminal (the script clears that flag), or
+go to System Settings → Privacy & Security and click **Open Anyway**.
+
+When the Storage tab first scans your projects, macOS may ask whether CodeBeacon can access your Documents folder.
+Click **Allow**. Nothing is ever uploaded: the app makes no network calls and only reads local files.
+
+### Options
+
+```
+./install.sh --folder ~/Code     # tell it which folder holds your projects
+./install.sh --build             # compile from source instead (needs: xcode-select --install)
+```
+
+By default it works out your projects folder from where your Claude chats run. If the Storage tab shows the wrong
+folder, set it with `--folder`, or any time later:
+
+```
+defaults write CodeBeacon projectsRoot "/Users/you/Code"
+pkill -x CodeBeacon
+```
+
+## Using it
+
+- **Drag** the header to move the window. **Click** the small pill to expand it again.
+- Floating, the header has three buttons: shrink to a pill, dock to the left edge, dock to the right edge.
+- Docked, it has three: auto-hide to a slim strip (hover to open, move away to close), move to the other edge, or float freely again.
+- Menu bar item (running and needs-you counts): shrink or expand, float or dock, reset the window position, or quit.
+- The Storage tab rescans every 15 minutes, or press the refresh button.
+
+## Uninstall
+
+```
+./uninstall.sh
+```
+
+## Good to know
+
+- It reads Claude's local chat files and uses `claude://` links. Those are not an official, stable interface, so a
+  Claude app update could change how some parts behave.
+- It can't see tool-permission prompts ("Allow this command?"), so a chat waiting on one still shows as running.
+- Progress and "time left" are estimates, based on the chat's earlier requests or its task list.
+- Deleting only ever happens inside your projects folder, only after you confirm, and always goes to the Trash.
+
+## Files
+
+- `CodeBeacon`: the app (Apple silicon + Intel)
+- `CodeBeacon.swift`: the full source (one file), for the curious
+- `install.sh` / `uninstall.sh`

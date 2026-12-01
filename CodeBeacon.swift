@@ -2654,17 +2654,40 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.3"
+let appVersion = "0.4"
+
+/// Runs a command and returns whether it succeeded plus what it printed.
+func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+    p.standardOutput = pipe; p.standardError = pipe
+    do { try p.run() } catch { return (false, "\(error)") }
+    let d = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus == 0, String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+}
 
 /// Looks at the project's public releases page (no sign-in, nothing about you is sent) and says when a newer version exists.
+/// "Update now" downloads that release's zip from the project's GitHub release address, checks it against the SHA-256
+/// checksum GitHub publishes, installs it over this copy (keeping the old one as CodeBeacon.prev) and restarts the widget.
 /// Turn the automatic check off with:  defaults write CodeBeacon checkForUpdates -bool false
 final class Updater: ObservableObject {
+    enum Phase { case idle, downloading, installing, restarting, failed }
     @Published var latest: String? = nil
     @Published var pageURL: URL? = nil
     @Published var dismissed = UserDefaults.standard.string(forKey: "dismissedUpdate") ?? ""
+    @Published var phase: Phase = .idle
+    @Published var progress = 0.0
+    @Published var error = ""
+    var assetURL: URL?
+    var assetName = ""
+    var digest = ""
+    var assetBytes = 0
+    var observation: NSKeyValueObservation?
     var say: ((String) -> Void)?
     var current: String { ProcessInfo.processInfo.environment["CODEBEACON_FAKE_VERSION"] ?? appVersion }
-    var visible: Bool { latest != nil && latest != dismissed }
+    var visible: Bool { latest != nil && (latest != dismissed || phase != .idle) }
+    static let repoPath = "/rajeevkugan/code-beacon/releases/download/"
 
     func start() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.check() }
@@ -2682,7 +2705,7 @@ final class Updater: ObservableObject {
 
     func check(manual: Bool = false) {
         if !manual, (UserDefaults.standard.object(forKey: "checkForUpdates") as? Bool) == false { return }
-        guard let url = URL(string: "https://api.github.com/repos/rajeevkugan/code-beacon/releases/latest") else { return }
+        guard phase == .idle || phase == .failed, let url = URL(string: "https://api.github.com/repos/rajeevkugan/code-beacon/releases/latest") else { return }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("CodeBeacon", forHTTPHeaderField: "User-Agent")
@@ -2697,6 +2720,12 @@ final class Updater: ObservableObject {
                 if Updater.newer(v, than: self.current) {
                     self.latest = v
                     self.pageURL = (j["html_url"] as? String).flatMap { URL(string: $0) }
+                    if let a = (j["assets"] as? [[String: Any]])?.first(where: { ($0["name"] as? String)?.hasSuffix(".zip") == true }) {
+                        self.assetURL = (a["browser_download_url"] as? String).flatMap { URL(string: $0) }
+                        self.assetName = (a["name"] as? String) ?? ""
+                        self.digest = ((a["digest"] as? String) ?? "").replacingOccurrences(of: "sha256:", with: "").lowercased()
+                        self.assetBytes = (a["size"] as? Int) ?? 0
+                    }
                     if manual { self.dismissed = ""; self.say?("Version \(v) is available. See the banner at the top.") }
                 } else {
                     self.latest = nil
@@ -2709,6 +2738,99 @@ final class Updater: ObservableObject {
     func dismiss() {
         dismissed = latest ?? ""
         UserDefaults.standard.set(dismissed, forKey: "dismissedUpdate")
+    }
+
+    func fail(_ msg: String) { error = msg; phase = .failed }
+
+    // MARK: Update now
+
+    func updateNow() {
+        guard let url = assetURL, let v = latest else { return }
+        guard url.scheme == "https", url.host == "github.com", url.path.hasPrefix(Updater.repoPath), digest.count == 64 else {
+            fail("This release can't be verified, so it won't be installed automatically. Use Release notes to download it yourself.")
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Install Code Beacon \(v)?"
+        a.informativeText = "This downloads \(assetName) (\(sizeStr(assetBytes / 1024))) from github.com/rajeevkugan/code-beacon, checks it against the checksum GitHub published, installs it over this version and restarts the widget.\n\nYour settings stay. The current version is kept as CodeBeacon.prev in case you want to go back."
+        a.addButton(withTitle: "Download & Install")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        phase = .downloading; progress = 0; error = ""
+        let task = URLSession.shared.downloadTask(with: URLRequest(url: url)) { [weak self] tmp, resp, err in
+            guard let self = self else { return }
+            guard let tmp = tmp, err == nil, (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                DispatchQueue.main.async { self.fail("The download didn't finish (\(err?.localizedDescription ?? "no data")). Try again.") }
+                return
+            }
+            let zip = NSTemporaryDirectory() + "CodeBeacon-update-\(UUID().uuidString).zip"
+            do { try FileManager.default.moveItem(at: tmp, to: URL(fileURLWithPath: zip)) }
+            catch { DispatchQueue.main.async { self.fail("Couldn't save the download.") }; return }
+            DispatchQueue.main.async { self.phase = .installing; self.progress = 1 }
+            DispatchQueue.global(qos: .utility).async {
+                let dir = ProcessInfo.processInfo.environment["CODEBEACON_APP_DIR"] ?? (NSHomeDirectory() + "/Library/Application Support/CodeBeacon")
+                if let e = Updater.performInstall(zip: zip, digest: self.digest, appDir: dir) { DispatchQueue.main.async { self.fail(e) }; return }
+                DispatchQueue.main.async { self.phase = .restarting; self.restart(dir) }
+            }
+        }
+        observation = task.progress.observe(\.fractionCompleted) { [weak self] p, _ in DispatchQueue.main.async { self?.progress = p.fractionCompleted } }
+        task.resume()
+    }
+
+    /// Checks the zip (checksum, contents, architecture, signature) and swaps the new app in. Returns an error, or nil when done.
+    /// Nothing is changed unless every check passes, and the old app is kept as CodeBeacon.prev.
+    static func performInstall(zip: String, digest: String, appDir: String) -> String? {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: zip) }
+        guard digest.count == 64, let got = sha256File(zip), got == digest.lowercased() else {
+            return "The download doesn't match the checksum GitHub published, so nothing was installed."
+        }
+        let work = NSTemporaryDirectory() + "CodeBeacon-update-" + UUID().uuidString
+        defer { try? fm.removeItem(atPath: work) }
+        do { try fm.createDirectory(atPath: work, withIntermediateDirectories: true) } catch { return "Couldn't prepare a temporary folder." }
+        guard runCmd("/usr/bin/ditto", ["-x", "-k", zip, work]).ok else { return "Couldn't unzip the download." }
+        let bin = work + "/CodeBeacon/CodeBeacon"
+        guard fm.fileExists(atPath: bin), let fh = FileHandle(forReadingAtPath: bin), let magic = try? fh.read(upToCount: 4), magic.count == 4 else {
+            return "The download doesn't contain the app."
+        }
+        try? fh.close()
+        let m = [UInt8](magic)
+        guard m == [0xCA, 0xFE, 0xBA, 0xBE] || m == [0xCF, 0xFA, 0xED, 0xFE] else { return "The downloaded file isn't a Mac app." }
+        let arch = runCmd("/usr/bin/uname", ["-m"]).out
+        guard runCmd("/usr/bin/lipo", ["-archs", bin]).out.contains(arch) else { return "The download doesn't support this Mac (\(arch))." }
+        do { try fm.createDirectory(atPath: appDir, withIntermediateDirectories: true) } catch { return "Couldn't open the install folder." }
+        let new = appDir + "/CodeBeacon.new", cur = appDir + "/CodeBeacon", prev = appDir + "/CodeBeacon.prev"
+        try? fm.removeItem(atPath: new)
+        do { try fm.copyItem(atPath: bin, toPath: new) } catch { return "Couldn't copy the new version." }
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: new)
+        _ = runCmd("/usr/bin/xattr", ["-cr", new])
+        guard runCmd("/usr/bin/codesign", ["-s", "-", "--force", new]).ok, runCmd("/usr/bin/codesign", ["-v", new]).ok else {
+            try? fm.removeItem(atPath: new)
+            return "Couldn't sign the new version, so nothing was changed."
+        }
+        try? fm.removeItem(atPath: prev)
+        if fm.fileExists(atPath: cur) {
+            do { try fm.moveItem(atPath: cur, toPath: prev) } catch { try? fm.removeItem(atPath: new); return "Couldn't set the old version aside, so nothing was changed." }
+        }
+        do { try fm.moveItem(atPath: new, toPath: cur) }
+        catch { try? fm.moveItem(atPath: prev, toPath: cur); return "Couldn't put the new version in place. The old one was restored." }
+        return nil
+    }
+
+    func restart(_ dir: String) {
+        if ProcessInfo.processInfo.environment["CODEBEACON_NO_RESTART"] != nil {
+            phase = .idle; latest = nil
+            say?("✅ Installed (test mode: not restarted).")
+            return
+        }
+        DispatchQueue.global().async {
+            let r = runCmd("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/com.codebeacon.widget"])
+            if !r.ok {            // not started by the login item: start the new copy ourselves and quit
+                let p = Process(); p.executableURL = URL(fileURLWithPath: dir + "/CodeBeacon"); try? p.run()
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
     }
 }
 
@@ -2861,21 +2983,54 @@ struct Board: View {
 
     @ViewBuilder var updateBanner: some View {
         if updater.visible, let v = updater.latest {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "arrow.down.circle.fill").font(.ui(14)).foregroundStyle(Tone.infoText).padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Version \(v) is available").font(.ui(12, .semibold))
-                    Text("You have \(updater.current). Download the new zip and run ./install.sh again.").font(.ui(10.5)).foregroundStyle(Color.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill").font(.ui(14)).foregroundStyle(Tone.infoText).padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Version \(v) is available").font(.ui(12, .semibold))
+                        Text("You have \(updater.current).").font(.ui(10.5)).foregroundStyle(Color.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if updater.phase == .idle || updater.phase == .failed {
+                        Button { updater.dismiss(); updater.phase = .idle } label: {
+                            Image(systemName: "xmark").font(.ui(9, .semibold)).foregroundStyle(Color.secondary).frame(width: 18, height: 18).contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("Hide until the next version")
+                    }
                 }
-                Spacer(minLength: 4)
-                Button { if let u = updater.pageURL { NSWorkspace.shared.open(u) } } label: {
-                    Text("Download").font(.ui(11, .semibold)).foregroundStyle(Tone.infoText).padding(.horizontal, 9).padding(.vertical, 3)
-                        .background(Capsule().fill(Tone.info.opacity(0.16)))
-                }.buttonStyle(.plain)
-                Button { updater.dismiss() } label: {
-                    Image(systemName: "xmark").font(.ui(9, .semibold)).foregroundStyle(Color.secondary).frame(width: 18, height: 18).contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Hide until the next version")
+                switch updater.phase {
+                case .idle:
+                    HStack(spacing: 8) {
+                        Button { updater.updateNow() } label: {
+                            Text("Update now").font(.ui(11.5, .semibold)).foregroundStyle(Color.white).padding(.horizontal, 14).padding(.vertical, 5).contentShape(Capsule())
+                        }.buttonStyle(.plain).glassShape(Capsule(), interactive: true, tint: Tone.info)
+                        Button { if let u = updater.pageURL { NSWorkspace.shared.open(u) } } label: {
+                            Text("Release notes").font(.ui(11, .medium)).foregroundStyle(Tone.infoText)
+                        }.buttonStyle(.plain)
+                    }
+                case .downloading:
+                    VStack(alignment: .leading, spacing: 5) {
+                        Bar(color: Tone.info, value: max(0.03, updater.progress), height: 4)
+                        Text("Downloading… \(Int(updater.progress * 100))%").font(.num(10.5)).foregroundStyle(Color.secondary)
+                    }
+                case .installing:
+                    VStack(alignment: .leading, spacing: 5) {
+                        Bar(color: Tone.info, value: nil, height: 4)
+                        Text("Checking and installing…").font(.ui(10.5)).foregroundStyle(Color.secondary)
+                    }
+                case .restarting:
+                    VStack(alignment: .leading, spacing: 5) {
+                        Bar(color: Tone.done, value: nil, height: 4)
+                        Text("Installed. Restarting…").font(.ui(10.5)).foregroundStyle(Color.secondary)
+                    }
+                case .failed:
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(updater.error).font(.ui(10.5)).foregroundStyle(Tone.needText).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Button("Try again") { updater.phase = .idle; updater.updateNow() }.buttonStyle(.plain).font(.ui(11, .semibold)).foregroundStyle(Tone.infoText)
+                            Button("Release notes") { if let u = updater.pageURL { NSWorkspace.shared.open(u) } }.buttonStyle(.plain).font(.ui(11, .medium)).foregroundStyle(Tone.infoText)
+                        }
+                    }
+                }
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading).surface(tint: Tone.info, radius: 10)
             .transition(.opacity)

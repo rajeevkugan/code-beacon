@@ -57,9 +57,22 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 ## Updates
 
 Code Beacon shows its version in the footer. About once a day it looks at this project's public releases page and, if a
-newer version exists, shows an **Update available** banner with a download link (or use **Check for Updates…** in the
-menu bar item). Nothing about you is sent. To update, download the new zip and run `./install.sh` again; your settings
-are kept. To turn the automatic check off:
+newer version exists, shows an **Update available** banner (or use **Check for Updates…** in the menu bar item). Nothing
+about you is sent.
+
+Press **Update now** in the banner and Code Beacon asks you to confirm, then it:
+
+1. downloads the release zip from this project's GitHub releases (and only from there),
+2. checks it against the SHA-256 checksum GitHub publishes for that file,
+3. checks that it is a real Mac app that fits your Mac, and signs it,
+4. keeps your current version as `CodeBeacon.prev` (in `~/Library/Application Support/CodeBeacon`),
+5. installs the new one and restarts. Your settings are kept.
+
+If any check fails, nothing is changed and the banner says why. **Release notes** opens the release page if you would
+rather download it yourself (then run `./install.sh` again). To go back to the previous version, quit Code Beacon and put
+`CodeBeacon.prev` back as `CodeBeacon`.
+
+To turn the automatic check off:
 
 ```
 defaults write CodeBeacon checkForUpdates -bool false

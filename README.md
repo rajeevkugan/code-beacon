@@ -41,6 +41,8 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 
 Needs macOS 13 or newer and the Claude desktop app. Works on Apple silicon and Intel. On macOS 26 and newer the panel uses Apple's Liquid Glass; on older versions it uses the standard translucent material.
 
+**Option A, the zip (no build tools needed).** Download `CodeBeacon-v0.1.zip` from the [Releases](../../releases) page, then:
+
 1. Unzip the folder anywhere (Downloads is fine).
 2. Open **Terminal**, type `cd ` (with a space), drag the unzipped `CodeBeacon` folder into the Terminal window, press Enter.
 3. Run:
@@ -48,6 +50,9 @@ Needs macOS 13 or newer and the Claude desktop app. Works on Apple silicon and I
 ```
 ./install.sh
 ```
+
+**Option B, from source.** Clone this repo and run `./install.sh` inside it. With no prebuilt app next to it, the script
+compiles `CodeBeacon.swift` itself. You need Apple's command line tools once: `xcode-select --install`.
 
 That's it. The panel appears at the top right of your screen (drag it wherever you like), and it starts automatically every time you log in.
 

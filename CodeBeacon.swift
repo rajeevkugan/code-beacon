@@ -842,7 +842,7 @@ func buildPlan(_ proj: String) -> Plan {
 // MARK: - Purge (choose what kinds of leftovers to remove; finals and source are always kept)
 
 enum PurgeKind: String, CaseIterable, Identifiable {
-    case testVideos, olderVideos, intermediates, testImages, frames, duplicates, cache, rawVideo, rawAudio, stale
+    case testVideos, olderVideos, intermediates, testImages, frames, duplicates, cache, rawVideo, rawAudio
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -855,7 +855,6 @@ enum PurgeKind: String, CaseIterable, Identifiable {
         case .cache: return "Caches & build folders"
         case .rawVideo: return "Raw video"
         case .rawAudio: return "Raw audio"
-        case .stale: return "Big & untouched"
         }
     }
     var blurb: String {
@@ -869,7 +868,6 @@ enum PurgeKind: String, CaseIterable, Identifiable {
         case .cache: return "node_modules, build output and other things that rebuild themselves."
         case .rawVideo: return "Downloaded and source footage the final was made from."
         case .rawAudio: return "Voice takes, music and stems used in the mix."
-        case .stale: return "Large videos and audio nobody has touched in 60+ days."
         }
     }
     var symbol: String {
@@ -883,11 +881,10 @@ enum PurgeKind: String, CaseIterable, Identifiable {
         case .cache: return "shippingbox"
         case .rawVideo: return "video"
         case .rawAudio: return "waveform"
-        case .stale: return "hourglass"
         }
     }
     /// Part of the Quick clean preset: leftovers that can be rebuilt or are superseded.
-    var quick: Bool { switch self { case .rawVideo, .rawAudio, .stale: return false; default: return true } }
+    var quick: Bool { switch self { case .rawVideo, .rawAudio: return false; default: return true } }
     /// Can't be re-created once gone.
     var careful: Bool { !quick }
 }
@@ -928,6 +925,84 @@ func sha256File(_ path: String) -> String? {
     return h.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
+// MARK: - What Claude worked on
+
+/// Which folders and files Claude has actually touched, read from the chat transcripts. Purge only ever lists these,
+/// so your own footage that happens to sit in a project folder is never offered.
+struct ClaudeIndex {
+    var pairs: [String: [String]] = [:]      // top-level folder -> second-level names Claude's chats mention (all lowercased)
+    var epoch = Date.distantPast             // the day of the first Claude chat: nothing older was made with Claude
+    var chats = 0
+    func related(_ path: String, root: String, created: Date) -> Bool {
+        guard created >= epoch, path.hasPrefix(root + "/") else { return false }
+        let comps = path.dropFirst(root.count + 1).split(separator: "/", maxSplits: 2).map { String($0).lowercased() }
+        guard comps.count >= 2, let list = pairs[comps[0]] else { return false }
+        return list.contains { $0 == comps[1] || $0.hasPrefix(comps[1] + " ") }
+    }
+}
+
+/// Every "<root>/<folder>/<name>" that appears in one transcript, found with a fast byte search.
+func claudePairs(file: String, root: String) -> Set<String> {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: file), options: .alwaysMapped) else { return [] }
+    let needle = Array((root + "/").utf8)
+    let stop: Set<UInt8> = [0x22, 0x5c, 0x27, 0x3c, 0x3e, 0x7c, 0x60, 0x29, 0x3b, 0x26, 0x0a, 0x0d, 0x09, 0x7d, 0x5d, 0x00]
+    var out = Set<String>()
+    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        guard let base = raw.baseAddress else { return }
+        let n = raw.count
+        var off = 0
+        needle.withUnsafeBytes { nb in
+            while off < n, let hit = memmem(base + off, n - off, nb.baseAddress!, needle.count) {
+                let pos = base.distance(to: UnsafeRawPointer(hit)) + needle.count
+                var bytes: [UInt8] = []
+                var i = pos
+                while i < n, bytes.count < 160, !stop.contains(raw[i]) { bytes.append(raw[i]); i += 1 }
+                if let str = String(bytes: bytes, encoding: .utf8) {
+                    let parts = str.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+                    if parts.count >= 2, !parts[0].isEmpty, !parts[1].isEmpty { out.insert((parts[0] + "/" + parts[1]).lowercased()) }
+                }
+                off = pos
+            }
+        }
+    }
+    return out
+}
+
+/// Builds (and caches, per transcript) the index of what Claude has worked on under `root`.
+func buildClaudeIndex(root: String) -> ClaudeIndex {
+    let fm = FileManager.default
+    let base = NSHomeDirectory() + "/.claude/projects"
+    let cachePath = NSHomeDirectory() + "/Library/Application Support/CodeBeacon/claude-index.json"
+    var cache: [String: [String: Any]] = [:]
+    if let d = try? Data(contentsOf: URL(fileURLWithPath: cachePath)), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+       (j["root"] as? String) == root, let f = j["files"] as? [String: [String: Any]] { cache = f }
+    var idx = ClaudeIndex(), all = Set<String>(), fresh: [String: [String: Any]] = [:]
+    var earliest = Date()
+    for d in (try? fm.contentsOfDirectory(atPath: base)) ?? [] {
+        for f in (try? fm.contentsOfDirectory(atPath: base + "/" + d)) ?? [] where f.hasSuffix(".jsonl") {
+            let path = base + "/" + d + "/" + f
+            guard let at = try? fm.attributesOfItem(atPath: path) else { continue }
+            let size = (at[.size] as? UInt64) ?? 0, mtime = ((at[.modificationDate] as? Date) ?? .distantPast).timeIntervalSince1970
+            if let c = at[.creationDate] as? Date, c < earliest { earliest = c }
+            idx.chats += 1
+            var pairs: [String]
+            if let c = cache[path], (c["size"] as? UInt64) == size || (c["size"] as? Int).map({ UInt64($0) }) == size,
+               (c["mtime"] as? Double) == mtime, let p = c["pairs"] as? [String] { pairs = p }
+            else { pairs = Array(claudePairs(file: path, root: root)) }
+            fresh[path] = ["size": size, "mtime": mtime, "pairs": pairs]
+            all.formUnion(pairs)
+        }
+    }
+    for p in all {
+        let parts = p.split(separator: "/", maxSplits: 1).map(String.init)
+        if parts.count == 2 { idx.pairs[parts[0], default: []].append(parts[1]) }
+    }
+    idx.epoch = earliest.addingTimeInterval(-86400)
+    try? fm.createDirectory(atPath: (cachePath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    if let d = try? JSONSerialization.data(withJSONObject: ["root": root, "files": fresh]) { try? d.write(to: URL(fileURLWithPath: cachePath)) }
+    return idx
+}
+
 /// Whole-word match, so "test" flags "test-render" and "tests" but not "latest" or "contest".
 func hasWord(_ s: String, _ words: [String]) -> Bool {
     for tok in s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
@@ -952,7 +1027,7 @@ func sampleHash(_ path: String, _ bytes: Int) -> String? {
 
 /// Looks through one folder (a project, or an umbrella of projects) and sorts every leftover into a kind.
 /// Never flags: finals and covers, anything changed in the last 2 hours, code, documents, or site/app assets.
-func scanPurge(_ proj: String, live: String) -> PurgeScan {
+func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: String = "") -> PurgeScan {
     let fm = FileManager.default
     let vidExt: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm"]
     let audExt: Set<String> = ["wav", "aif", "aiff", "flac", "m4a", "aac", "mp3", "ogg", "caf"]
@@ -966,7 +1041,6 @@ func scanPurge(_ proj: String, live: String) -> PurgeScan {
     let assetDirs: Set<String> = ["public", "assets", "static", "src", "img", "images", "photos", "pictures", "gallery", "icons", "fonts"]
     let inputDirs: Set<String> = ["public", "capture", "cap", "assets", "static", "raw", "src", "source", "sources", "input", "inputs", "img", "images", "photos", "pictures", "gallery"]
     let recent = Date().addingTimeInterval(-7200)
-    let stale = Date().addingTimeInterval(-60 * 86400)
 
     // units: each sub-project of an umbrella folder (reel-xxx/ with out, batch, remotion…), or the folder itself
     var units: [String] = []
@@ -996,8 +1070,10 @@ func scanPurge(_ proj: String, live: String) -> PurgeScan {
     /// Finals that came from a delivery (batch) folder mean everything in out/ was a step on the way there.
     func unitDelivered(_ path: String) -> Bool { finalsByUnit[unitOf(path)]?.basis == "the delivery batch" }
 
-    let keys: [URLResourceKey] = [.isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey]
+    let keys: [URLResourceKey] = [.isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
     guard let en = fm.enumerator(at: URL(fileURLWithPath: proj), includingPropertiesForKeys: keys, options: []) else { return PurgeScan() }
+    /// Only things Claude made or worked on are ever listed.
+    func claudeMade(_ path: String, _ created: Date?) -> Bool { index == nil || index!.related(path, root: root, created: created ?? .distantPast) }
     typealias F = (path: String, rel: String, parts: [String], name: String, kb: Int, bytes: Int, mod: Date, ext: String)
     var files: [F] = []
     var items: [PurgeItem] = []
@@ -1016,7 +1092,7 @@ func scanPurge(_ proj: String, live: String) -> PurgeScan {
             let isVenv = lname.hasPrefix(".venv") || lname.hasPrefix("venv") || fm.fileExists(atPath: u.path + "/pyvenv.cfg")
             if junkDirs.contains(lname) || isVenv {
                 en.skipDescendants()
-                if mod < recent {
+                if mod < recent && claudeMade(u.path, v?.creationDate) {
                     let kb = runDUDirs(u.path).first { $0.0 == u.path }?.1 ?? 0
                     if kb > 20_000 { add(u.path, kb, true, .cache, isVenv ? "Python environment, reinstalls with pip" : "rebuilds itself") }
                 }
@@ -1035,7 +1111,7 @@ func scanPurge(_ proj: String, live: String) -> PurgeScan {
                     let superseded = ["old", "bad", "backup", "copy", "test", "tmp", "temp", "draft"].contains { lname.contains($0) }
                     let isInput = !superseded && (parts + [lname]).contains { inputDirs.contains($0) || $0.hasSuffix("-raw") || $0.hasSuffix("-site") }
                     let deliver = ["final", "export", "deliver", "release", "upload"].contains { lname.contains($0) } || (parts + [lname]).contains("out")
-                    if kb > 20_000 && mod < recent && !isInput && !deliver { add(u.path, kb, true, .frames, "\(numbered) numbered frames") }
+                    if kb > 20_000 && mod < recent && !isInput && !deliver && claudeMade(u.path, v?.creationDate) { add(u.path, kb, true, .frames, "\(numbered) numbered frames") }
                     continue
                 }
             }
@@ -1043,6 +1119,7 @@ func scanPurge(_ proj: String, live: String) -> PurgeScan {
         }
         let ext = u.pathExtension.lowercased()
         guard vidExt.contains(ext) || audExt.contains(ext) || imgExt.contains(ext) else { continue }
+        if !claudeMade(u.path, v?.creationDate) { continue }                 // not Claude's: never listed, never hashed
         let kb = ((v?.totalFileAllocatedSize ?? 0) + 1023) / 1024
         files.append((u.path, rel, parts, lname, kb, v?.fileSize ?? 0, v?.contentModificationDate ?? .distantPast, ext))
     }
@@ -1116,12 +1193,6 @@ func scanPurge(_ proj: String, live: String) -> PurgeScan {
             add(f.path, f.kb, false, .olderVideos, "older version, keeping \(best.name)")
         }
     }
-    // 3. big and untouched: only files nothing above has claimed
-    let claimed = Set(items.map { $0.path })
-    for f in files where (vidExt.contains(f.ext) || audExt.contains(f.ext)) && f.kb >= 100_000 && f.mod < stale
-        && !claimed.contains(f.path) && !protected.contains(f.path) && !f.parts.contains("batch") {
-        add(f.path, f.kb, false, .stale, "not opened in \(Int(Date().timeIntervalSince(f.mod) / 86400)) days")
-    }
     // skip units where a render or process is running right now
     var busy: [String] = []
     for u in units where u != proj && (live.contains(u + "/") || live.contains(u + " ") || live.contains(u + "\n")) { busy.append(u) }
@@ -1147,6 +1218,7 @@ final class PurgeModel: ObservableObject {
     @Published var freedKB = 0
     @Published var trashed = 0
     @Published var failures: [String] = []
+    @Published var chatsRead = 0
     let projects: [String]
     let title: String
     let allowedRoot: String
@@ -1162,10 +1234,13 @@ final class PurgeModel: ObservableObject {
         q.async { [weak self] in
             guard let self = self else { return }
             let live = liveProcessText()
+            DispatchQueue.main.async { self.status = "Reading what Claude worked on…" }
+            let idx = buildClaudeIndex(root: self.allowedRoot)
+            DispatchQueue.main.async { self.chatsRead = idx.chats }
             var all = PurgeScan()
             for (i, p) in self.projects.enumerated() {
                 DispatchQueue.main.async { self.status = "Looking through \((p as NSString).lastPathComponent) (\(i + 1) of \(self.projects.count))…" }
-                let r = scanPurge(p, live: live)
+                let r = scanPurge(p, live: live, index: idx, root: self.allowedRoot)
                 all.items += r.items; all.keeps += r.keeps; all.units += r.units; all.busy += r.busy
             }
             all.items.sort { $0.kb > $1.kb }
@@ -2850,7 +2925,7 @@ struct PurgeView: View {
             }
             Bar(color: Tone.info, value: m.totalKB > 0 ? max(0.02, Double(m.selectedKB) / Double(m.totalKB)) : 0.02, height: 4)
             Text(m.preset == 0 ? "Quick removes leftovers that rebuild or are superseded. Raw footage and audio stay."
-                 : m.preset == 1 ? "Deep also removes raw video, raw audio and big untouched files. Those can't be re-created."
+                 : m.preset == 1 ? "Deep also removes raw video and raw audio. Those can't be re-created."
                  : "Pick exactly what you want below.")
                 .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -2925,7 +3000,7 @@ struct PurgeView: View {
                 Image(systemName: "lock.shield.fill").font(.ui(15)).foregroundStyle(Tone.doneText)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Always kept").font(.ui(13, .semibold))
-                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus all your code, documents and app or site assets. Anything changed in the last 2 hours is skipped.")
+                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus all your code, documents and app or site assets. Only files Claude created or worked on (read from \(m.chatsRead) chats) are ever listed, so your own footage is never offered. Anything changed in the last 2 hours is skipped.")
                         .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()

@@ -26,7 +26,7 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 - Shows how much disk your project folders use, by chat or by folder.
 - Tap a folder to see what's inside; magnifier = show in Finder, trash = move to Trash (you confirm first).
 - ✨ **Purge leftovers…** (on the Storage summary, or inside any project) opens a pop-up where you choose which kinds
-  of files to remove. It finds ten kinds, shows how much each would free, and lets you open any kind to untick single
+  of files to remove. It finds nine kinds, shows how much each would free, and lets you open any kind to untick single
   files:
   - **Test videos**: drafts, previews and samples.
   - **Older versions**: earlier cuts (v1, v2, voice-only) once a newer or final render exists.
@@ -35,9 +35,13 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
   - **Frame dumps**: folders of numbered stills that can be pulled from the video again.
   - **Duplicate files**: identical copies (compared by content); the one in your delivery folder is kept.
   - **Caches & build folders**: `node_modules`, build output, Python environments.
-  - **Raw video, raw audio, big & untouched files**: things that can't be re-created, so they are off by default.
+  - **Raw video and raw audio**: downloads, source footage, voice takes and music used in the mix. They can't be
+    re-created, so they are off by default.
   - Pick **Quick** (safe leftovers only), **Deep** (everything) or **Custom**. Optionally back the finals up to the
     Desktop first. Everything goes to the Trash, so it is undoable.
+  - **Only Claude's own files.** Purge reads your Claude chats to see which folders and files Claude created or
+    worked on, and only ever lists those. Your own footage and files are never offered, even if they sit in a project
+    folder.
   - **Always kept:** final renders and covers, code, documents, app and site assets, anything changed in the last
     2 hours, and any folder where a render or process is running right now.
 - **Keeps your finals.** Before a project folder is trashed, Code Beacon looks for its final render and cover (the files

@@ -25,8 +25,21 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 **Storage tab**
 - Shows how much disk your project folders use, by chat or by folder.
 - Tap a folder to see what's inside; magnifier = show in Finder, trash = move to Trash (you confirm first).
-- 🧹 **Smart clean** finds old test renders and rebuildable cache (node_modules and similar) and keeps the final
-  versions. You review a checklist before anything is moved. Everything goes to the Trash, so it is undoable.
+- ✨ **Purge leftovers…** (on the Storage summary, or inside any project) opens a pop-up where you choose which kinds
+  of files to remove. It finds ten kinds, shows how much each would free, and lets you open any kind to untick single
+  files:
+  - **Test videos**: drafts, previews and samples.
+  - **Older versions**: earlier cuts (v1, v2, voice-only) once a newer or final render exists.
+  - **Intermediate renders**: renders left by build tools such as Remotion.
+  - **Test images**: check frames, previews, contact sheets and study screenshots.
+  - **Frame dumps**: folders of numbered stills that can be pulled from the video again.
+  - **Duplicate files**: identical copies (compared by content); the one in your delivery folder is kept.
+  - **Caches & build folders**: `node_modules`, build output, Python environments.
+  - **Raw video, raw audio, big & untouched files**: things that can't be re-created, so they are off by default.
+  - Pick **Quick** (safe leftovers only), **Deep** (everything) or **Custom**. Optionally back the finals up to the
+    Desktop first. Everything goes to the Trash, so it is undoable.
+  - **Always kept:** final renders and covers, code, documents, app and site assets, anything changed in the last
+    2 hours, and any folder where a render or process is running right now.
 - **Keeps your finals.** Before a project folder is trashed, Code Beacon looks for its final render and cover (the files
   in a `batch` delivery folder, anything named "final", or the newest render in `out`). It offers to copy them to
   Desktop › Code Beacon Finals › <readable name, e.g. gta6-purple-mclaren> first, checks every copy, then moves everything else to the Trash.

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CryptoKit
 
 struct Stats {
     var prompt = ""
@@ -838,6 +839,406 @@ func buildPlan(_ proj: String) -> Plan {
                 keepCount: ks.count, keepKB: ks.reduce(0) { $0 + $1.kb })
 }
 
+// MARK: - Purge (choose what kinds of leftovers to remove; finals and source are always kept)
+
+enum PurgeKind: String, CaseIterable, Identifiable {
+    case testVideos, olderVideos, intermediates, testImages, frames, duplicates, cache, rawVideo, rawAudio, stale
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .testVideos: return "Test videos"
+        case .olderVideos: return "Older versions"
+        case .intermediates: return "Intermediate renders"
+        case .testImages: return "Test images"
+        case .frames: return "Frame dumps"
+        case .duplicates: return "Duplicate files"
+        case .cache: return "Caches & build folders"
+        case .rawVideo: return "Raw video"
+        case .rawAudio: return "Raw audio"
+        case .stale: return "Big & untouched"
+        }
+    }
+    var blurb: String {
+        switch self {
+        case .testVideos: return "Drafts, previews and samples rendered along the way."
+        case .olderVideos: return "Earlier cuts (v1, voice-only…) once a newer or final render exists."
+        case .intermediates: return "Renders left by build tools that the final was made from."
+        case .testImages: return "Check frames, previews, contact sheets and study screenshots."
+        case .frames: return "Folders of numbered stills that can be pulled from the video again."
+        case .duplicates: return "Identical copies. The one in your delivery folder is kept."
+        case .cache: return "node_modules, build output and other things that rebuild themselves."
+        case .rawVideo: return "Downloaded and source footage the final was made from."
+        case .rawAudio: return "Voice takes, music and stems used in the mix."
+        case .stale: return "Large videos and audio nobody has touched in 60+ days."
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .testVideos: return "film"
+        case .olderVideos: return "clock.arrow.circlepath"
+        case .intermediates: return "gearshape.2"
+        case .testImages: return "photo"
+        case .frames: return "rectangle.stack"
+        case .duplicates: return "doc.on.doc"
+        case .cache: return "shippingbox"
+        case .rawVideo: return "video"
+        case .rawAudio: return "waveform"
+        case .stale: return "hourglass"
+        }
+    }
+    /// Part of the Quick clean preset: leftovers that can be rebuilt or are superseded.
+    var quick: Bool { switch self { case .rawVideo, .rawAudio, .stale: return false; default: return true } }
+    /// Can't be re-created once gone.
+    var careful: Bool { !quick }
+}
+
+struct PurgeItem: Identifiable {
+    let path: String
+    let kb: Int
+    let isDir: Bool
+    let kind: PurgeKind
+    let project: String      // the folder that was scanned
+    let why: String
+    var on: Bool
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+    var rel: String { path.hasPrefix(project + "/") ? String(path.dropFirst(project.count + 1)) : path }
+}
+
+struct PurgeKeep: Identifiable {
+    let path: String
+    let kb: Int
+    let isCover: Bool
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+struct PurgeScan {
+    var items: [PurgeItem] = []
+    var keeps: [PurgeKeep] = []
+    var units: [String] = []          // each project/sub-project root that has finals, for the optional backup
+    var busy: [String] = []           // folders skipped because a render or process is running in them
+}
+
+func sha256File(_ path: String) -> String? {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? fh.close() }
+    var h = SHA256()
+    while let d = try? fh.read(upToCount: 4 << 20), !d.isEmpty { h.update(data: d) }
+    return h.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+/// Whole-word match, so "test" flags "test-render" and "tests" but not "latest" or "contest".
+func hasWord(_ s: String, _ words: [String]) -> Bool {
+    for tok in s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+        let t = String(tok).trimmingCharacters(in: .decimalDigits)
+        for w in words where t == w || t == w + "s" || t == w + "ing" || t == w + "ed" { return true }
+    }
+    return false
+}
+
+/// For very large files: size plus three 4 MB samples (start, middle, end). Fast, and good enough to say "looks identical".
+func sampleHash(_ path: String, _ bytes: Int) -> String? {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? fh.close() }
+    var h = SHA256()
+    h.update(data: Data("\(bytes)".utf8))
+    for off in [0, max(0, bytes / 2 - 2 << 20), max(0, bytes - 4 << 20)] {
+        try? fh.seek(toOffset: UInt64(off))
+        if let d = try? fh.read(upToCount: 4 << 20) { h.update(data: d) }
+    }
+    return h.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+/// Looks through one folder (a project, or an umbrella of projects) and sorts every leftover into a kind.
+/// Never flags: finals and covers, anything changed in the last 2 hours, code, documents, or site/app assets.
+func scanPurge(_ proj: String, live: String) -> PurgeScan {
+    let fm = FileManager.default
+    let vidExt: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm"]
+    let audExt: Set<String> = ["wav", "aif", "aiff", "flac", "m4a", "aac", "mp3", "ogg", "caf"]
+    let imgExt: Set<String> = ["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "heic"]
+    let junkDirs: Set<String> = ["node_modules", ".next", ".turbo", ".parcel-cache", "__pycache__", ".cache", ".venv", "venv", "tmp", "temp"]
+    let testWords = ["test", "tmp", "temp", "draft", "preview", "wip", "scratch", "old", "attempt", "backup", "copy", "check"]
+    let imgTestWords = ["check", "test", "preview", "draft", "tmp", "temp", "compare", "contact", "mock", "wip", "scratch", "diff"]
+    let imgTestDirs: Set<String> = ["study", "tmp", "temp", "preview", "previews", "scratch", "review", "checks"]
+    let rawDirs: Set<String> = ["download", "downloads", "raw", "source", "sources", "input", "inputs", "footage", "capture", "captures", "dl", "reference", "references", "stems", "voice", "voices", "takes"]
+    let renderDirs: Set<String> = ["out", "output", "outputs", "export", "exports", "render", "renders"]
+    let assetDirs: Set<String> = ["public", "assets", "static", "src", "img", "images", "photos", "pictures", "gallery", "icons", "fonts"]
+    let inputDirs: Set<String> = ["public", "capture", "cap", "assets", "static", "raw", "src", "source", "sources", "input", "inputs", "img", "images", "photos", "pictures", "gallery"]
+    let recent = Date().addingTimeInterval(-7200)
+    let stale = Date().addingTimeInterval(-60 * 86400)
+
+    // units: each sub-project of an umbrella folder (reel-xxx/ with out, batch, remotion…), or the folder itself
+    var units: [String] = []
+    let marks = ["out", "batch", "remotion"]
+    if !marks.contains(where: { fm.fileExists(atPath: proj + "/" + $0) }) {            // an umbrella, not a project itself
+        for n in (try? fm.contentsOfDirectory(atPath: proj)) ?? [] where !n.hasPrefix(".") {
+            let p = proj + "/" + n
+            if marks.contains(where: { fm.fileExists(atPath: p + "/" + $0) }) { units.append(p) }
+        }
+    }
+    if units.isEmpty { units = [proj] }
+    var finalsByUnit: [String: Finals] = [:]
+    var protected = Set<String>()
+    var keeps: [PurgeKeep] = []
+    var finalUnits: [String] = []
+    for u in units {
+        let f = findFinals(u)
+        finalsByUnit[u] = f
+        if !f.isEmpty { finalUnits.append(u) }
+        for p in f.videos + f.covers where protected.insert(p).inserted {
+            let kb = (((try? fm.attributesOfItem(atPath: p))?[.size] as? UInt64).map { Int($0 / 1024) }) ?? 0
+            keeps.append(PurgeKeep(path: p, kb: kb, isCover: f.covers.contains(p)))
+        }
+    }
+    func unitOf(_ path: String) -> String { units.first { path.hasPrefix($0 + "/") } ?? proj }
+    func unitHasFinal(_ path: String) -> Bool { !(finalsByUnit[unitOf(path)]?.isEmpty ?? true) }
+    /// Finals that came from a delivery (batch) folder mean everything in out/ was a step on the way there.
+    func unitDelivered(_ path: String) -> Bool { finalsByUnit[unitOf(path)]?.basis == "the delivery batch" }
+
+    let keys: [URLResourceKey] = [.isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey]
+    guard let en = fm.enumerator(at: URL(fileURLWithPath: proj), includingPropertiesForKeys: keys, options: []) else { return PurgeScan() }
+    typealias F = (path: String, rel: String, parts: [String], name: String, kb: Int, bytes: Int, mod: Date, ext: String)
+    var files: [F] = []
+    var items: [PurgeItem] = []
+    func add(_ path: String, _ kb: Int, _ isDir: Bool, _ kind: PurgeKind, _ why: String) {
+        items.append(PurgeItem(path: path, kb: kb, isDir: isDir, kind: kind, project: proj, why: why, on: kind.quick))
+    }
+    while let u = en.nextObject() as? URL {
+        let name = u.lastPathComponent, lname = name.lowercased()
+        let v = try? u.resourceValues(forKeys: Set(keys))
+        let rel = String(u.path.dropFirst(proj.count + 1))
+        let parts = rel.lowercased().split(separator: "/").dropLast().map(String.init)
+        if v?.isDirectory == true {
+            if name == ".git" { en.skipDescendants(); continue }
+            let mod = v?.contentModificationDate ?? .distantPast
+            // build caches and Python virtual environments (any folder with a pyvenv.cfg, whatever it is called)
+            let isVenv = lname.hasPrefix(".venv") || lname.hasPrefix("venv") || fm.fileExists(atPath: u.path + "/pyvenv.cfg")
+            if junkDirs.contains(lname) || isVenv {
+                en.skipDescendants()
+                if mod < recent {
+                    let kb = runDUDirs(u.path).first { $0.0 == u.path }?.1 ?? 0
+                    if kb > 20_000 { add(u.path, kb, true, .cache, isVenv ? "Python environment, reinstalls with pip" : "rebuilds itself") }
+                }
+                continue
+            }
+            // a folder that is mostly numbered images is a frame dump (unless something builds from it)
+            let names = (try? fm.contentsOfDirectory(atPath: u.path)) ?? []
+            if names.count >= 20 {
+                let numbered = names.filter { n in
+                    let ns = n as NSString
+                    return imgExt.contains(ns.pathExtension.lowercased()) && ns.deletingPathExtension.last?.isNumber == true
+                }.count
+                if Double(numbered) >= Double(names.count) * 0.9 {
+                    en.skipDescendants()
+                    let kb = runDUDirs(u.path).first { $0.0 == u.path }?.1 ?? 0
+                    let superseded = ["old", "bad", "backup", "copy", "test", "tmp", "temp", "draft"].contains { lname.contains($0) }
+                    let isInput = !superseded && (parts + [lname]).contains { inputDirs.contains($0) || $0.hasSuffix("-raw") || $0.hasSuffix("-site") }
+                    let deliver = ["final", "export", "deliver", "release", "upload"].contains { lname.contains($0) } || (parts + [lname]).contains("out")
+                    if kb > 20_000 && mod < recent && !isInput && !deliver { add(u.path, kb, true, .frames, "\(numbered) numbered frames") }
+                    continue
+                }
+            }
+            continue
+        }
+        let ext = u.pathExtension.lowercased()
+        guard vidExt.contains(ext) || audExt.contains(ext) || imgExt.contains(ext) else { continue }
+        let kb = ((v?.totalFileAllocatedSize ?? 0) + 1023) / 1024
+        files.append((u.path, rel, parts, lname, kb, v?.fileSize ?? 0, v?.contentModificationDate ?? .distantPast, ext))
+    }
+
+    // 1. identical copies: group same-size media files and compare their content
+    var dupReason: [String: String] = [:]
+    let cand = files.filter { f in
+        f.bytes >= 1_000_000 && (!imgExt.contains(f.ext) || !(f.parts.contains { assetDirs.contains($0) || inputDirs.contains($0) || $0.hasSuffix("-site") || $0.hasSuffix("-raw") }))
+    }
+    var bySize: [Int: [F]] = [:]
+    for f in cand { bySize[f.bytes, default: []].append(f) }
+    for (_, g) in bySize where g.count > 1 {
+        var byHash: [String: [F]] = [:]
+        for f in g { if let h = (f.bytes > 200_000_000 ? sampleHash(f.path, f.bytes) : sha256File(f.path)) { byHash[h, default: []].append(f) } }
+        for (_, same) in byHash where same.count > 1 {
+            // keep: a protected final, else the copy in a delivery (batch) folder, else the shortest path
+            let keeper = same.first { protected.contains($0.path) } ?? same.first { $0.parts.contains("batch") }
+                ?? same.min { $0.rel.count < $1.rel.count }!
+            for f in same where f.path != keeper.path && !protected.contains(f.path) {
+                dupReason[f.path] = "identical to \((keeper.path as NSString).lastPathComponent)" + (f.bytes > 200_000_000 ? " (matched by sampling)" : "")
+            }
+        }
+    }
+
+    // 2. everything else, in order of trust
+    for f in files {
+        if protected.contains(f.path) || f.mod > recent { continue }
+        if f.parts.contains("batch") { continue }                               // a delivery folder is always kept whole
+        let isVid = vidExt.contains(f.ext), isAud = audExt.contains(f.ext), isImg = imgExt.contains(f.ext)
+        let stem = (f.name as NSString).deletingPathExtension
+        let dirParts = f.parts.enumerated().filter { !($0.offset == 0 && ["test", "tests"].contains($0.element)) }.map { $0.element }
+        let testy = hasWord(stem, testWords) || dirParts.contains { hasWord($0, testWords) }
+        let nameKeep = hasWord(stem, ["cover", "thumb", "thumbnail", "poster", "final", "logo", "icon"])
+        if let why = dupReason[f.path] {
+            add(f.path, f.kb, false, .duplicates, why)
+            if isImg || f.bytes > 200_000_000, let i = items.indices.last { items[i].on = false }
+            continue
+        }
+        if isVid && f.kb >= 1000 {
+            if testy && !nameKeep { add(f.path, f.kb, false, .testVideos, "test / draft in its name or folder"); continue }
+            if f.parts.contains("remotion") {
+                if f.parts.contains("public") { add(f.path, f.kb, false, .rawVideo, "an input of the Remotion build"); continue }
+                add(f.path, f.kb, false, .intermediates, "render left by the build tool"); continue
+            }
+            if f.parts.contains(where: { rawDirs.contains($0) }) { add(f.path, f.kb, false, .rawVideo, "source / downloaded footage"); continue }
+            if f.parts.contains(where: { renderDirs.contains($0) }) && unitDelivered(f.path) {
+                add(f.path, f.kb, false, .olderVideos, "the delivered final is kept"); continue
+            }
+            continue
+        }
+        if isAud && f.kb >= 500 {
+            if unitHasFinal(f.path) || testy { add(f.path, f.kb, false, .rawAudio, testy ? "test / draft audio" : "used in the mix; the final is kept"); continue }
+        }
+        if isImg {
+            if f.parts.contains(where: { assetDirs.contains($0) || $0.hasSuffix("-site") }) { continue }       // app and site assets are never touched
+            let looksTest = hasWord(stem, imgTestWords) || dirParts.contains { imgTestDirs.contains($0) || hasWord($0, imgTestWords) }
+            if looksTest && !nameKeep { add(f.path, f.kb, false, .testImages, "check / preview / study image"); continue }
+        }
+    }
+    // version families (same folder, same name apart from v1 / v2 / final / draft): keep the final or newest, flag the rest.
+    // A different word in the name (alpha, green, vertical, 4k) is a different deliverable and is left alone.
+    var fam: [String: [F]] = [:]
+    for f in files where vidExt.contains(f.ext) && f.kb >= 1000 && !f.parts.contains("batch") {
+        // same format only: a .mov and an .mp4 of one shot are two deliverables, not versions
+        fam[(f.path as NSString).deletingLastPathComponent + "|" + stemOf(f.name) + "|" + f.ext, default: []].append(f)
+    }
+    let claimedNow = Set(items.map { $0.path })
+    for (_, g) in fam where g.count > 1 {
+        let best = g.first { protected.contains($0.path) } ?? g.first { hasWord(($0.name as NSString).deletingPathExtension, ["final"]) } ?? g.max { $0.mod < $1.mod }!
+        for f in g where f.path != best.path && !protected.contains(f.path) && f.mod <= recent && !claimedNow.contains(f.path) {
+            add(f.path, f.kb, false, .olderVideos, "older version, keeping \(best.name)")
+        }
+    }
+    // 3. big and untouched: only files nothing above has claimed
+    let claimed = Set(items.map { $0.path })
+    for f in files where (vidExt.contains(f.ext) || audExt.contains(f.ext)) && f.kb >= 100_000 && f.mod < stale
+        && !claimed.contains(f.path) && !protected.contains(f.path) && !f.parts.contains("batch") {
+        add(f.path, f.kb, false, .stale, "not opened in \(Int(Date().timeIntervalSince(f.mod) / 86400)) days")
+    }
+    // skip units where a render or process is running right now
+    var busy: [String] = []
+    for u in units where u != proj && (live.contains(u + "/") || live.contains(u + " ") || live.contains(u + "\n")) { busy.append(u) }
+    if units == [proj] && (live.contains(proj + "/") || live.contains(proj + " ")) { busy.append(proj) }
+    if !busy.isEmpty { items.removeAll { it in busy.contains { it.path.hasPrefix($0 + "/") || it.path == $0 } } }
+    items.sort { $0.kb > $1.kb }
+    return PurgeScan(items: items, keeps: keeps.sorted { $0.kb > $1.kb }, units: finalUnits, busy: busy)
+}
+
+/// Everything the Purge window needs: what was found, what is selected, and doing the work.
+final class PurgeModel: ObservableObject {
+    enum Phase { case scanning, review, purging, done }
+    @Published var phase: Phase = .scanning
+    @Published var status = "Looking through your folders…"
+    @Published var items: [PurgeItem] = []
+    @Published var keeps: [PurgeKeep] = []
+    @Published var busy: [String] = []
+    @Published var units: [String] = []
+    @Published var backup = false
+    @Published var preset = 0                        // 0 quick, 1 deep, 2 custom
+    @Published var expanded: Set<PurgeKind> = []
+    @Published var progress = 0.0
+    @Published var freedKB = 0
+    @Published var trashed = 0
+    @Published var failures: [String] = []
+    let projects: [String]
+    let title: String
+    let allowedRoot: String
+    var onFinished: (() -> Void)?
+    private let q = DispatchQueue(label: "purge", qos: .utility)
+
+    init(projects: [String], title: String, allowedRoot: String) {
+        self.projects = projects; self.title = title; self.allowedRoot = allowedRoot
+    }
+
+    func scan() {
+        phase = .scanning
+        q.async { [weak self] in
+            guard let self = self else { return }
+            let live = liveProcessText()
+            var all = PurgeScan()
+            for (i, p) in self.projects.enumerated() {
+                DispatchQueue.main.async { self.status = "Looking through \((p as NSString).lastPathComponent) (\(i + 1) of \(self.projects.count))…" }
+                let r = scanPurge(p, live: live)
+                all.items += r.items; all.keeps += r.keeps; all.units += r.units; all.busy += r.busy
+            }
+            all.items.sort { $0.kb > $1.kb }
+            DispatchQueue.main.async {
+                self.items = all.items; self.keeps = all.keeps; self.units = all.units; self.busy = all.busy
+                self.phase = .review
+            }
+        }
+    }
+
+    // MARK: selection
+    func items(_ k: PurgeKind) -> [PurgeItem] { items.filter { $0.kind == k } }
+    func kb(_ k: PurgeKind) -> Int { items(k).reduce(0) { $0 + $1.kb } }
+    func selectedKB(_ k: PurgeKind) -> Int { items(k).filter { $0.on }.reduce(0) { $0 + $1.kb } }
+    var selected: [PurgeItem] { items.filter { $0.on } }
+    var selectedKB: Int { selected.reduce(0) { $0 + $1.kb } }
+    var totalKB: Int { items.reduce(0) { $0 + $1.kb } }
+    /// 1 all selected, 0.5 some, 0 none
+    func state(_ k: PurgeKind) -> Double {
+        let a = items(k); if a.isEmpty { return 0 }
+        let n = a.filter { $0.on }.count
+        return n == 0 ? 0 : n == a.count ? 1 : 0.5
+    }
+    func setKind(_ k: PurgeKind, _ on: Bool) {
+        for i in items.indices where items[i].kind == k { items[i].on = on }
+        preset = 2
+    }
+    func toggleKind(_ k: PurgeKind) { setKind(k, state(k) < 1) }
+    func toggle(_ id: String) {
+        if let i = items.firstIndex(where: { $0.id == id }) { items[i].on.toggle(); preset = 2 }
+    }
+    func applyPreset(_ p: Int) {
+        preset = p
+        if p == 2 { return }
+        for i in items.indices { items[i].on = p == 1 ? true : items[i].kind.quick }
+    }
+
+    // MARK: doing it
+    func purge() {
+        let todo = selected.filter { $0.path.hasPrefix(allowedRoot + "/") }
+        if todo.isEmpty { return }
+        phase = .purging; progress = 0; freedKB = 0; trashed = 0; failures = []
+        let total = Double(todo.count)
+        let backup = self.backup, units = self.units
+        q.async { [weak self] in
+            guard let self = self else { return }
+            var blocked = Set<String>()
+            if backup {
+                for u in units where todo.contains(where: { $0.path.hasPrefix(u + "/") }) {
+                    if let err = saveFinals(u, findFinals(u)) {
+                        blocked.insert(u)
+                        DispatchQueue.main.async { self.failures.append("\((u as NSString).lastPathComponent): couldn't back up the finals (\(err)), so nothing was deleted there") }
+                    }
+                }
+            }
+            var done = 0, freed = 0, n = 0
+            for it in todo {
+                n += 1
+                if blocked.contains(where: { it.path.hasPrefix($0 + "/") }) { continue }
+                if FileManager.default.fileExists(atPath: it.path) {
+                    do { try FileManager.default.trashItem(at: URL(fileURLWithPath: it.path), resultingItemURL: nil); done += 1; freed += it.kb }
+                    catch { DispatchQueue.main.async { self.failures.append("\(it.name): \(error.localizedDescription)") } }
+                }
+                if n % 3 == 0 || n == todo.count { DispatchQueue.main.async { self.progress = Double(n) / total; self.freedKB = freed; self.trashed = done } }
+            }
+            DispatchQueue.main.async {
+                self.freedKB = freed; self.trashed = done; self.progress = 1; self.phase = .done
+                self.onFinished?()
+            }
+        }
+    }
+}
+
 final class Store: ObservableObject {
     @Published var toast = ""
     @Published var chatDirs: [ChatDir] = []
@@ -1086,6 +1487,12 @@ final class Store: ObservableObject {
                 if save && done > 0 { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: NSHomeDirectory() + "/Desktop/Code Beacon Finals")]) }
             }
         }
+    }
+
+    /// After a purge: forget cached listings and rescan the sizes.
+    func refreshAfterPurge() {
+        kids = [:]; fin = [:]; plans = [:]
+        scanStorage()
     }
 
     func reveal(_ e: Entry) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: e.path)]) }
@@ -1685,6 +2092,13 @@ struct StorageView: View {
                 }
             }.font(.ui(10.5)).foregroundStyle(Color.secondary).lineLimit(1)
             Text("Deleting moves items to the Trash.").font(.ui(10.5)).foregroundStyle(Color.secondary)
+            Button { purgeHandler?(store.storage.filter { $0.isDir }.map { $0.path }, "All Claude projects · \(store.storage.filter { $0.isDir }.count) folders") } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles").font(.ui(11, .semibold))
+                    Text("Purge leftovers…").font(.ui(12, .semibold))
+                }
+                .foregroundStyle(Tone.infoText).frame(maxWidth: .infinity).padding(.vertical, 8).contentShape(Rectangle())
+            }.buttonStyle(.plain).background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Tone.info.opacity(0.14)))
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading).surface()
     }
@@ -1735,7 +2149,13 @@ struct StorageView: View {
                     .font(.ui(11)).foregroundStyle(Color.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     .help(chats.joined(separator: "\n"))
             }
-            smartClean(e)
+            Button { purgeHandler?([e.path], title ?? e.name) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles").font(.ui(11, .semibold))
+                    Text("Purge leftovers…").font(.ui(11.5, .semibold))
+                }
+                .foregroundStyle(Tone.infoText).frame(maxWidth: .infinity).padding(.vertical, 7).contentShape(Rectangle())
+            }.buttonStyle(.plain).background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.info.opacity(0.14)))
             if !doneKids.isEmpty {
                 Button { store.trashFinished(e.path) } label: {
                     HStack(spacing: 6) {
@@ -2354,6 +2774,261 @@ struct Board: View {
     }
 }
 
+// MARK: - Purge window
+
+var purgeHandler: (([String], String) -> Void)?
+
+struct PurgeView: View {
+    @ObservedObject var m: PurgeModel
+    var close: () -> Void
+    @State private var showKeeps = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Hairline()
+            switch m.phase {
+            case .scanning: centered { VStack(spacing: 12) { ProgressView().controlSize(.large); Text(m.status).font(.ui(12)).foregroundStyle(Color.secondary) } }
+            case .review: review
+            case .purging: purging
+            case .done: done
+            }
+        }
+        .frame(width: 560, height: 720)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    func centered<C: View>(@ViewBuilder _ c: () -> C) -> some View { c().frame(maxWidth: .infinity, maxHeight: .infinity) }
+
+    var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "sparkles").font(.ui(17, .semibold)).foregroundStyle(Color.white)
+                .frame(width: 38, height: 38)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(LinearGradient(colors: [Tone.info, Color(nsColor: .systemIndigo)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Purge").font(.ui(20, .semibold))
+                Text(m.title).font(.ui(12)).foregroundStyle(Color.secondary).lineLimit(1)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 22).padding(.top, 34).padding(.bottom, 16)
+    }
+
+    // MARK: review
+    var review: some View {
+        VStack(spacing: 0) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    summary
+                    if !m.busy.isEmpty { busyNote }
+                    ForEach(PurgeKind.allCases.filter { !m.items($0).isEmpty }) { kindCard($0) }
+                    let none = PurgeKind.allCases.filter { m.items($0).isEmpty }
+                    if !none.isEmpty {
+                        Text("Nothing found for: " + none.map { $0.title }.joined(separator: ", ")).font(.ui(11)).foregroundStyle(Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+                    }
+                    keepsCard
+                }.padding(.horizontal, 22).padding(.vertical, 16)
+            }
+            Hairline()
+            footer
+        }
+    }
+
+    var summary: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Frees up to").font(.ui(11, .medium)).foregroundStyle(Color.secondary)
+                    Text(sizeStr(m.selectedKB)).font(.system(size: 34, weight: .semibold).monospacedDigit())
+                    Text("of \(sizeStr(m.totalKB)) found · \(m.selected.count) of \(m.items.count) selected")
+                        .font(.ui(11)).foregroundStyle(Color.secondary).lineLimit(1)
+                }
+                Spacer()
+                Segmented(items: [("bolt.fill", "Quick"), ("flame.fill", "Deep"), ("slider.horizontal.3", "Custom")], sel: Binding(get: { m.preset }, set: { m.applyPreset($0) }), small: true)
+                    .frame(width: 230)
+            }
+            Bar(color: Tone.info, value: m.totalKB > 0 ? max(0.02, Double(m.selectedKB) / Double(m.totalKB)) : 0.02, height: 4)
+            Text(m.preset == 0 ? "Quick removes leftovers that rebuild or are superseded. Raw footage and audio stay."
+                 : m.preset == 1 ? "Deep also removes raw video, raw audio and big untouched files. Those can't be re-created."
+                 : "Pick exactly what you want below.")
+                .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading).surface()
+    }
+
+    var busyNote: some View {
+        Badge(symbol: "gearshape.fill", text: "\(m.busy.count) folder\(m.busy.count == 1 ? " is" : "s are") busy right now (a render or process is running) and \(m.busy.count == 1 ? "was" : "were") skipped.", color: Tone.runText)
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading).surface(tint: Tone.run, radius: 10)
+    }
+
+    func checkbox(_ s: Double, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: s == 1 ? "checkmark.circle.fill" : s == 0.5 ? "minus.circle.fill" : "circle").font(.ui(18))
+                .foregroundStyle(s > 0 ? Color.accentColor : Color.secondary).frame(width: 24, height: 24).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    func kindCard(_ k: PurgeKind) -> some View {
+        let open = m.expanded.contains(k)
+        let list = m.items(k)
+        let multi = m.projects.count > 1
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                checkbox(m.state(k)) { m.toggleKind(k) }
+                Image(systemName: k.symbol).font(.ui(13, .medium)).foregroundStyle(k.careful ? Tone.runText : Tone.infoText)
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill((k.careful ? Tone.run : Tone.info).opacity(0.14)))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(k.title).font(.ui(13, .semibold))
+                        if k.careful { Text("can't be re-created").font(.ui(9.5, .semibold)).foregroundStyle(Tone.runText).padding(.horizontal, 6).padding(.vertical, 1).background(Capsule().fill(Tone.run.opacity(0.15))) }
+                    }
+                    Text(k.blurb).font(.ui(11)).foregroundStyle(Color.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(sizeStr(m.kb(k))).font(.num(13, .semibold))
+                    Text("\(list.count) item\(list.count == 1 ? "" : "s")").font(.ui(10.5)).foregroundStyle(Color.secondary)
+                }
+                Image(systemName: "chevron.right").font(.ui(10, .semibold)).foregroundStyle(Color.secondary).rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation(.easeInOut(duration: 0.18)) { if open { m.expanded.remove(k) } else { m.expanded.insert(k) } } }
+            if open {
+                VStack(alignment: .leading, spacing: 7) {
+                    Hairline().padding(.top, 10)
+                    ForEach(list.prefix(40)) { it in
+                        HStack(spacing: 8) {
+                            Button { m.toggle(it.id) } label: {
+                                Image(systemName: it.on ? "checkmark.square.fill" : "square").font(.ui(13)).foregroundStyle(it.on ? Color.accentColor : Color.secondary)
+                            }.buttonStyle(.plain)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text((multi ? (it.project as NSString).lastPathComponent + " › " : "") + it.rel).font(.ui(11.5)).lineLimit(1).truncationMode(.middle)
+                                Text(it.why).font(.ui(10.5)).foregroundStyle(Color.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Text(sizeStr(it.kb)).font(.num(11.5)).foregroundStyle(Color.secondary)
+                            SmallButton(symbol: "magnifyingglass", help: "Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: it.path)]) }
+                        }
+                    }
+                    if list.count > 40 { Text("and \(list.count - 40) more, all covered by the checkbox above").font(.ui(11)).foregroundStyle(Color.secondary) }
+                }
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).surface()
+    }
+
+    var keepsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield.fill").font(.ui(15)).foregroundStyle(Tone.doneText)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Always kept").font(.ui(13, .semibold))
+                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus all your code, documents and app or site assets. Anything changed in the last 2 hours is skipped.")
+                        .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if !m.keeps.isEmpty { Image(systemName: "chevron.right").font(.ui(10, .semibold)).foregroundStyle(Color.secondary).rotationEffect(.degrees(showKeeps ? 90 : 0)) }
+            }
+            .contentShape(Rectangle()).onTapGesture { if !m.keeps.isEmpty { withAnimation(.easeInOut(duration: 0.18)) { showKeeps.toggle() } } }
+            if showKeeps {
+                Hairline()
+                ForEach(m.keeps.prefix(30)) { k in
+                    HStack(spacing: 8) {
+                        Image(systemName: k.isCover ? "photo" : "film").font(.ui(10)).foregroundStyle(Tone.doneText).frame(width: 14)
+                        Text(k.name).font(.ui(11.5)).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(sizeStr(k.kb)).font(.num(11.5)).foregroundStyle(Color.secondary)
+                    }
+                }
+                if m.keeps.count > 30 { Text("and \(m.keeps.count - 30) more").font(.ui(11)).foregroundStyle(Color.secondary) }
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).surface(tint: Tone.done, radius: 12)
+    }
+
+    var footer: some View {
+        VStack(spacing: 10) {
+            if !m.units.isEmpty {
+                Toggle(isOn: $m.backup) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Back up final renders to the Desktop first").font(.ui(12, .medium))
+                        Text("Copies each final video and cover to Desktop › Code Beacon Finals, then checks the copy.").font(.ui(10.5)).foregroundStyle(Color.secondary)
+                    }
+                }.toggleStyle(.switch).controlSize(.small)
+            }
+            Text("Everything goes to the Trash, so you can put it back.").font(.ui(11)).foregroundStyle(Color.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 10) {
+                Button("Cancel") { close() }.buttonStyle(.plain).font(.ui(12, .medium)).foregroundStyle(Color.secondary).padding(.horizontal, 8)
+                Spacer()
+                Button { m.purge() } label: {
+                    Text(m.selected.isEmpty ? "Nothing selected" : "Move \(m.selected.count) item\(m.selected.count == 1 ? "" : "s") · \(sizeStr(m.selectedKB)) to Trash")
+                        .font(.ui(12.5, .semibold)).foregroundStyle(Color.white).lineLimit(1).fixedSize()
+                        .padding(.horizontal, 18).padding(.vertical, 9).contentShape(Capsule())
+                }
+                .buttonStyle(.plain).glassShape(Capsule(), interactive: true, tint: m.selected.isEmpty ? Color.gray : Tone.need)
+                .disabled(m.selected.isEmpty)
+            }
+        }
+        .padding(.horizontal, 22).padding(.vertical, 14)
+    }
+
+    // MARK: purging / done
+    var purging: some View {
+        centered {
+            VStack(spacing: 14) {
+                Text("Moving to the Trash…").font(.ui(16, .semibold))
+                Bar(color: Tone.info, value: max(0.02, m.progress), height: 6).frame(width: 300)
+                Text("\(m.trashed) items · \(sizeStr(m.freedKB)) so far").font(.num(12)).foregroundStyle(Color.secondary)
+            }
+        }
+    }
+
+    var done: some View {
+        centered {
+            VStack(spacing: 14) {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 48)).foregroundStyle(Tone.done)
+                Text("Freed \(sizeStr(m.freedKB))").font(.system(size: 28, weight: .semibold).monospacedDigit())
+                Text("\(m.trashed) item\(m.trashed == 1 ? "" : "s") moved to the Trash. Your finals were not touched.").font(.ui(12)).foregroundStyle(Color.secondary)
+                if !m.failures.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(m.failures.count) problem\(m.failures.count == 1 ? "" : "s"):").font(.ui(11, .semibold)).foregroundStyle(Tone.needText)
+                        ForEach(Array(m.failures.prefix(4)), id: \.self) { Text($0).font(.ui(10.5)).foregroundStyle(Color.secondary).lineLimit(2) }
+                    }.padding(10).frame(maxWidth: 440, alignment: .leading).surface(tint: Tone.need, radius: 10)
+                }
+                HStack(spacing: 10) {
+                    Button("Scan again") { m.scan() }.buttonStyle(.plain).font(.ui(12, .medium)).foregroundStyle(Tone.infoText)
+                    Button { close() } label: {
+                        Text("Done").font(.ui(12.5, .semibold)).foregroundStyle(Color.white).padding(.horizontal, 22).padding(.vertical, 8).contentShape(Capsule())
+                    }.buttonStyle(.plain).glassShape(Capsule(), interactive: true, tint: Tone.info)
+                }.padding(.top, 6)
+            }
+        }
+    }
+}
+
+final class PurgeWindowController {
+    var window: NSWindow?
+    func show(projects: [String], title: String, allowedRoot: String, onFinished: @escaping () -> Void) {
+        window?.close()
+        let m = PurgeModel(projects: projects, title: title, allowedRoot: allowedRoot)
+        m.onFinished = onFinished
+        let host = NSHostingView(rootView: PurgeView(m: m, close: { [weak self] in self?.window?.close() }))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 720), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.isReleasedWhenClosed = false
+        w.contentView = host
+        w.center()
+        w.level = .floating
+        window = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        m.scan()
+    }
+}
+
 final class Panel: NSPanel {
     override var canBecomeKey: Bool { false }
 }
@@ -2368,6 +3043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var fullHeight: CGFloat = 620
     var animUntil = Date.distantPast
     var lastDock = 0
+    let purgeWindow = PurgeWindowController()
     let ud = UserDefaults.standard
 
     var visible: NSRect { (panel?.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame }
@@ -2511,6 +3187,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.menu = menu
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.layout() }
 
+        purgeHandler = { [weak self] projects, title in
+            guard let self = self else { return }
+            self.purgeWindow.show(projects: projects, title: title, allowedRoot: self.store.projectsRoot) { [weak self] in self?.store.refreshAfterPurge() }
+        }
         lastDock = prefs.dock
         if prefs.dock == 0 { place() }
         layout()

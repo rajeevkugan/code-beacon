@@ -2652,6 +2652,66 @@ struct PerfCard: View {
     }
 }
 
+// MARK: - Updates
+
+let appVersion = "0.3"
+
+/// Looks at the project's public releases page (no sign-in, nothing about you is sent) and says when a newer version exists.
+/// Turn the automatic check off with:  defaults write CodeBeacon checkForUpdates -bool false
+final class Updater: ObservableObject {
+    @Published var latest: String? = nil
+    @Published var pageURL: URL? = nil
+    @Published var dismissed = UserDefaults.standard.string(forKey: "dismissedUpdate") ?? ""
+    var say: ((String) -> Void)?
+    var current: String { ProcessInfo.processInfo.environment["CODEBEACON_FAKE_VERSION"] ?? appVersion }
+    var visible: Bool { latest != nil && latest != dismissed }
+
+    func start() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.check() }
+        Timer.scheduledTimer(withTimeInterval: 12 * 3600, repeats: true) { [weak self] _ in self?.check() }
+    }
+
+    static func newer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    func check(manual: Bool = false) {
+        if !manual, (UserDefaults.standard.object(forKey: "checkForUpdates") as? Bool) == false { return }
+        guard let url = URL(string: "https://api.github.com/repos/rajeevkugan/code-beacon/releases/latest") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("CodeBeacon", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let d = data, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let tag = j["tag_name"] as? String else {
+                    if manual { self.say?("Couldn't check for updates right now. Try again later.") }
+                    return
+                }
+                let v = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                if Updater.newer(v, than: self.current) {
+                    self.latest = v
+                    self.pageURL = (j["html_url"] as? String).flatMap { URL(string: $0) }
+                    if manual { self.dismissed = ""; self.say?("Version \(v) is available. See the banner at the top.") }
+                } else {
+                    self.latest = nil
+                    if manual { self.say?("✅ You're up to date (version \(self.current)).") }
+                }
+            }
+        }.resume()
+    }
+
+    func dismiss() {
+        dismissed = latest ?? ""
+        UserDefaults.standard.set(dismissed, forKey: "dismissedUpdate")
+    }
+}
+
 // MARK: - Board
 
 extension View {
@@ -2688,7 +2748,7 @@ struct CreditLink: View {
     var body: some View {
         Button { if let u = URL(string: "https://www.instagram.com/rajeevkugan/") { NSWorkspace.shared.open(u) } } label: {
             Text("Created by @rajeevkugan").font(.ui(10.5, .medium)).underline(hover)
-                .foregroundStyle(hover ? Color.primary : Color.secondary).frame(maxWidth: .infinity)
+                .foregroundStyle(hover ? Color.primary : Color.secondary)
         }.buttonStyle(.plain).help("instagram.com/rajeevkugan").onHover { hover = $0 }
     }
 }
@@ -2697,6 +2757,7 @@ struct Board: View {
     @ObservedObject var store: Store
     @ObservedObject var prefs: Prefs
     @ObservedObject var perf: Perf
+    @ObservedObject var updater: Updater
     var radius: CGFloat { prefs.rendSlim ? 22 : 18 }
 
     var body: some View {
@@ -2706,12 +2767,16 @@ struct Board: View {
         Color.clear.overlay(alignment: prefs.dock == -1 ? .topTrailing : .topLeading) {
             VStack(alignment: .leading, spacing: 12) {
                 header(working.count, action.count)
+                updateBanner
                 toast
                 Segmented(items: [("bubble.left.and.bubble.right.fill", "Chats"),
                                   ("internaldrive.fill", store.totalKB > 0 ? "Storage · \(sizeStr(store.totalKB))" : "Storage")],
                           sel: Binding(get: { prefs.tab }, set: { prefs.tab = $0 }))
                 ScrollView(showsIndicators: false) { content(working, action, completed).padding(.vertical, 6) }.id(prefs.tab).mask(fade)
-                CreditLink()
+                HStack(spacing: 6) {
+                    CreditLink()
+                    Text("· v\(appVersion)").font(.ui(10.5, .medium)).foregroundStyle(Color.secondary)
+                }.frame(maxWidth: .infinity)
             }
             .padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 10).frame(width: 330)
             .opacity(prefs.rendSlim ? 0 : 1).allowsHitTesting(!prefs.rendSlim)
@@ -2791,6 +2856,29 @@ struct Board: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder var updateBanner: some View {
+        if updater.visible, let v = updater.latest {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill").font(.ui(14)).foregroundStyle(Tone.infoText).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Version \(v) is available").font(.ui(12, .semibold))
+                    Text("You have \(updater.current). Download the new zip and run ./install.sh again.").font(.ui(10.5)).foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button { if let u = updater.pageURL { NSWorkspace.shared.open(u) } } label: {
+                    Text("Download").font(.ui(11, .semibold)).foregroundStyle(Tone.infoText).padding(.horizontal, 9).padding(.vertical, 3)
+                        .background(Capsule().fill(Tone.info.opacity(0.16)))
+                }.buttonStyle(.plain)
+                Button { updater.dismiss() } label: {
+                    Image(systemName: "xmark").font(.ui(9, .semibold)).foregroundStyle(Color.secondary).frame(width: 18, height: 18).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Hide until the next version")
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading).surface(tint: Tone.info, radius: 10)
+            .transition(.opacity)
         }
     }
 
@@ -3114,6 +3202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = Store()
     let prefs = Prefs()
     let perf = Perf()
+    let updater = Updater()
     var anchor: NSPoint?                 // the window's top-right corner: it stays put when the size changes
     var fullHeight: CGFloat = 620
     var animUntil = Date.distantPast
@@ -3224,11 +3313,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         place()
         remember()
     }
+    @objc func checkUpdates() { updater.check(manual: true) }
     @objc func quit() { NSApp.terminate(nil) }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         if ProcessInfo.processInfo.environment["CODEBEACON_APPEARANCE"] == "light" { NSApp.appearance = NSAppearance(named: .aqua) }
-        let host = NSHostingView(rootView: Board(store: store, prefs: prefs, perf: perf))
+        let host = NSHostingView(rootView: Board(store: store, prefs: prefs, perf: perf, updater: updater))
         panel = Panel(contentRect: NSRect(x: 0, y: 0, width: 330, height: 620),
                       styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
         host.sizingOptions = []          // content must never dictate the window size
@@ -3258,6 +3348,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Dock to Right Edge", action: #selector(dockRight), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Reset Position", action: #selector(resetPosition), keyEquivalent: "").target = self
         menu.addItem(.separator())
+        let about = menu.addItem(withTitle: "Code Beacon \(appVersion)", action: nil, keyEquivalent: ""); about.isEnabled = false
+        menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "").target = self
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Code Beacon", action: #selector(quit), keyEquivalent: "q").target = self
         item.menu = menu
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.layout() }
@@ -3266,6 +3359,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             self.purgeWindow.show(projects: projects, title: title, allowedRoot: self.store.projectsRoot) { [weak self] in self?.store.refreshAfterPurge() }
         }
+        updater.say = { [weak self] in self?.store.say($0) }
+        updater.start()
         lastDock = prefs.dock
         if prefs.dock == 0 { place() }
         layout()

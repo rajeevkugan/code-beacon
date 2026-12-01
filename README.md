@@ -54,6 +54,17 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 - Or dock it to the left or right edge of the screen. Docked, it can auto-hide to a slim strip of status dots and
   flies out when you hover over it.
 
+## Updates
+
+Code Beacon shows its version in the footer. About once a day it looks at this project's public releases page and, if a
+newer version exists, shows an **Update available** banner with a download link (or use **Check for Updates…** in the
+menu bar item). Nothing about you is sent. To update, download the new zip and run `./install.sh` again; your settings
+are kept. To turn the automatic check off:
+
+```
+defaults write CodeBeacon checkForUpdates -bool false
+```
+
 ## Install (about a minute)
 
 Needs macOS 13 or newer and the Claude desktop app. Works on Apple silicon and Intel. On macOS 26 and newer the panel uses Apple's Liquid Glass; on older versions it uses the standard translucent material.

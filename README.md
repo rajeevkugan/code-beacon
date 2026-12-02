@@ -53,8 +53,17 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 **Layout**
 - A free-floating window: drag it by the header and leave it anywhere. It remembers where you put it, and you can
   resize its height from the bottom edge. The header button shrinks it to a small pill of status dots.
-- Or dock it to the left or right edge of the screen. Docked, it can auto-hide to a slim strip of status dots and
-  flies out when you hover over it.
+- Or put it somewhere else (gear button in the header, or the menu bar item › Position):
+  - **Left or right edge**: auto-hides to a slim strip of status dots and flies out when you hover.
+  - **Bottom or top edge**: a small shelf pill (just above the Dock at the bottom) that rises into the full panel on hover.
+  - **Dock icon**: Code Beacon gets a Dock icon showing the running count and a red "needs you" badge. Hover the icon
+    and the panel pops up beside it (this needs Accessibility permission, which macOS asks for once; without it,
+    clicking the Dock icon still opens the panel). Right-click the icon for a list of your chats; pick one to open it.
+  - **Menu bar**: hover or click the menu bar item and the panel drops down. Right-click it for the menu.
+- **Pin** (header) keeps it open: it stops an edge dock from auto-hiding, or keeps a Dock icon / menu bar pop-up up
+  until you unpin it.
+- **Open delay**: a slider in the menu bar item sets how long the pointer must rest on a docked edge or icon before
+  it opens (Instant to 5 seconds, in 0.1 steps), so it doesn't pop open while you're just closing another window.
 
 ## Updates
 
@@ -123,9 +132,12 @@ pkill -x CodeBeacon
 ## Using it
 
 - **Drag** the header to move the window. **Click** the small pill to expand it again.
-- Floating, the header has three buttons: shrink to a pill, dock to the left edge, dock to the right edge.
-- Docked, it has three: auto-hide to a slim strip (hover to open, move away to close), move to the other edge, or float freely again.
-- Menu bar item (running and needs-you counts): shrink or expand, float or dock, reset the window position, or quit.
+- The header has three buttons: the gauge (live CPU and memory; pin it and it becomes part of the panel and pushes the
+  chats down), the pin (floating: shrink to a pill; docked: keep it open) and the gear (every position).
+- In the gauge card, the ⓘ next to Mem pressure and Swap explains what they mean, and the ✕ on a busy process quits it
+  after a confirmation that says exactly what will happen.
+- Under the Chats and Storage tabs a second line shows active / done counts, and the space Claude takes and what's free.
+- Menu bar item (running and needs-you counts): shrink or expand, Position, show in the Dock, open delay, reset the window position, updates, or quit.
 - The Storage tab rescans every 15 minutes, or press the refresh button.
 
 ## Uninstall

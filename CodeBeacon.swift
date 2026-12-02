@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CryptoKit
+import ApplicationServices
 
 struct Stats {
     var prompt = ""
@@ -324,17 +325,36 @@ func pct(_ s: String) -> String {
 }
 
 final class Prefs: ObservableObject {
-    /// 0 = free-floating window, -1 = docked to the left edge, 1 = docked to the right edge
-    @Published var dock: Int { didSet { UserDefaults.standard.set(dock, forKey: "dockSide"); hovering = false; syncRender(); onChange?() } }
+    /// 0 = free-floating window, -1 / 1 = left / right edge, 2 / -2 = bottom / top edge,
+    /// 3 = pops up over the Dock icon, 4 = drops down from the menu bar icon
+    @Published var dock: Int { didSet { UserDefaults.standard.set(dock, forKey: "dockSide"); stay = false; hovering = false; syncRender(); onChange?() } }
     /// Floating: shrunk to a pill. Docked: auto-hides to a slim strip that flies out on hover.
     @Published var collapsed: Bool { didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed"); syncRender(); onChange?() } }
     @Published var hovering = false { didSet { syncRender(); onChange?() } }
     var hoverWork: DispatchWorkItem?
+    @Published var stay = false                  // pop-up modes: pinned open
+    var keepOpen: (() -> Bool)?                  // true while the pointer is still on the panel or its trigger
+    var showDockMenu: (() -> Void)?              // the "more places to dock" menu
+    var isPop: Bool { dock == 3 || dock == 4 }
+    var isHoriz: Bool { dock == 2 || dock == -2 }
+    /// Seconds the pointer must rest on a docked edge before it opens (0 = instantly). Set from the menu bar item.
+    var openDelay: Double { UserDefaults.standard.double(forKey: "openDelay") }
     func setHover(_ h: Bool) {
         hoverWork?.cancel()
-        if h { if !hovering { hovering = true } }
-        else {
-            let w = DispatchWorkItem { [weak self] in self?.hovering = false }
+        if h {
+            if hovering { return }
+            let d = openDelay
+            if d <= 0 { hovering = true; return }
+            let w = DispatchWorkItem { [weak self] in self?.hovering = true }
+            hoverWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + d, execute: w)
+        } else if !hovering {
+            return                                  // left before it opened: nothing to close
+        } else {
+            let w = DispatchWorkItem { [weak self] in
+                if self?.keepOpen?() == true { return }
+                self?.hovering = false
+            }
             hoverWork = w
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
         }
@@ -354,7 +374,7 @@ final class Prefs: ObservableObject {
         collapsed = d.bool(forKey: "collapsed")
         rendSlim = collapsed
     }
-    var slim: Bool { collapsed && (dock == 0 || !hovering) }
+    var slim: Bool { isPop ? !hovering : collapsed && (dock == 0 || !hovering) }
 }
 
 // MARK: - Storage
@@ -700,9 +720,13 @@ func hint(_ e: Entry) -> String? {
     return nil
 }
 
+private var freeDiskCache: (Date, Double?) = (.distantPast, nil)
 func freeDiskGB() -> Double? {
+    if Date().timeIntervalSince(freeDiskCache.0) < 30 { return freeDiskCache.1 }     // the panel redraws often; ask the disk twice a minute
     let v = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-    return v?.volumeAvailableCapacityForImportantUsage.map { Double($0) / 1e9 }
+    let r = v?.volumeAvailableCapacityForImportantUsage.map { Double($0) / 1e9 }
+    freeDiskCache = (Date(), r)
+    return r
 }
 
 // MARK: - Smart clean (remove test renders, keep finals)
@@ -1415,6 +1439,7 @@ final class Store: ObservableObject {
     let root = NSHomeDirectory() + "/Library/Application Support/Claude/claude-code-sessions"
     var timer: Timer?
     var cache: [String: (UInt64, Stats?)] = [:]
+    var jcache: [String: (Date, UInt64, [String: Any])] = [:]      // parsed session files, re-read only when they change
     let q = DispatchQueue(label: "load", qos: .utility)
     var busy = false
 
@@ -1719,8 +1744,16 @@ final class Store: ObservableObject {
                 for b in (try? fm.contentsOfDirectory(atPath: "\(self.root)/\(a)")) ?? [] {
                     let dir = "\(self.root)/\(a)/\(b)"
                     for f in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where f.hasPrefix("local_") && f.hasSuffix(".json") {
-                        guard let data = fm.contents(atPath: "\(dir)/\(f)"),
-                              let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                        let path = "\(dir)/\(f)"
+                        let at = try? fm.attributesOfItem(atPath: path)
+                        let mt = (at?[.modificationDate] as? Date) ?? .distantPast, sz = (at?[.size] as? UInt64) ?? 0
+                        let d: [String: Any]
+                        if let c = self.jcache[path], c.0 == mt, c.1 == sz { d = c.2 }
+                        else {
+                            guard let data = fm.contents(atPath: path),
+                                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                            d = j; self.jcache[path] = (mt, sz, j)
+                        }
                         if (d["isArchived"] as? Bool) == true { continue }
                         rows.append((f, d, (d["lastActivityAt"] as? Double) ?? 0))
                     }
@@ -1917,13 +1950,14 @@ struct IconButton: View {
     let symbol: String
     let help: String
     var dot: Color? = nil                    // a small status dot on the corner
+    var on = false                           // a toggle that is switched on
     var onHover: ((Bool) -> Void)? = nil
     let action: () -> Void
     @State private var hover = false
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol).font(.ui(12, .medium))
-                .foregroundStyle(hover ? Color.primary : Color.secondary)
+                .foregroundStyle(on ? Tone.infoText : hover ? Color.primary : Color.secondary)
                 .frame(width: 28, height: 28)
                 .contentShape(Circle())
                 .overlay(alignment: .topTrailing) {
@@ -1995,6 +2029,7 @@ struct Segmented: View {
     let items: [(symbol: String, title: String)]
     @Binding var sel: Int
     var small = false
+    var subs: [AnyView] = []                  // optional second line under each title
     @Namespace private var ns
     var body: some View {
         GlassGroup(spacing: 4) { HStack(spacing: 2) {
@@ -2011,12 +2046,15 @@ struct Segmented: View {
     /// One segment. The selected one carries the glass itself, so its label always draws on top of it.
     @ViewBuilder func segment(_ i: Int) -> some View {
         let on = sel == i
-        let label = HStack(spacing: 5) {
-            Image(systemName: items[i].symbol).font(.ui(small ? 10 : 11, .medium))
-            Text(items[i].title).font(.ui(small ? 11 : 12, on ? .semibold : .medium)).lineLimit(1)
+        let label = VStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Image(systemName: items[i].symbol).font(.ui(small ? 10 : 11, .medium))
+                Text(items[i].title).font(.ui(small ? 11 : 12, on ? .semibold : .medium)).lineLimit(1)
+            }
+            if i < subs.count { subs[i].font(.ui(10, .medium)).lineLimit(1).foregroundStyle(Color.secondary.opacity(on ? 1 : 0.85)) }
         }
         .foregroundStyle(on ? Color.primary : Color.secondary)
-        .frame(maxWidth: .infinity).padding(.vertical, small ? 4 : 5)
+        .frame(maxWidth: .infinity).padding(.vertical, small ? 4 : (i < subs.count ? 6 : 5))
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         if #available(macOS 26.0, *) {
             if on { label.glassEffect(.regular.interactive(), in: shape).glassEffectID("seg", in: ns).contentShape(Rectangle()) }
@@ -2446,7 +2484,41 @@ struct PerfProc: Identifiable {
     var rssKB: Int
     var count: Int
     var claude: Bool
+    var pids: [Int] = []          // only processes you own (others can't be quit from here)
     var id: String { name }
+}
+
+/// Names that should never be quit from the widget: quitting them logs you out or freezes the screen.
+let protectedProcs: Set<String> = ["WindowServer", "loginwindow", "launchd", "kernel_task", "Finder", "Dock", "SystemUIServer", "CodeBeacon", "CodeBeaconDev", "coreaudiod", "cfprefsd", "UserEventAgent", "distnoted", "hidd", "bluetoothd", "mds", "mds_stores", "fseventsd", "WindowManager", "ControlCenter", "NotificationCenter", "Spotlight"]
+
+func signalProcs(_ pids: [Int], force: Bool) {
+    let me = Int(getpid())
+    for p in pids where p != me && p > 1 { kill(pid_t(p), force ? SIGKILL : SIGTERM) }
+}
+
+/// Asks, in plain words, what quitting this will do, then does it. `done` runs afterwards on the main thread.
+func confirmQuit(_ p: PerfProc, done: @escaping () -> Void) {
+    let a = NSAlert()
+    let n = p.pids.count
+    a.messageText = n > 1 ? "Quit \(n) “\(p.name)” processes?" : "Quit “\(p.name)”?"
+    var info = "Using \(String(format: "%.0f", p.cpu))% of a core and \(sizeStr(p.rssKB)) of memory right now.\n\n"
+    info += "“Quit” asks \(n > 1 ? "each one" : "it") to close normally (like pressing ⌘Q), so it can save its work. "
+    info += "“Force quit” ends \(n > 1 ? "them" : "it") immediately, and anything unsaved is lost.\n\n"
+    if p.claude { info += "This is part of Claude. Quitting it can stop running Claude chats and background tasks.\n\n" }
+    if p.name.lowercased().contains("helper") || p.name.lowercased().contains("renderer") { info += "Helpers belong to an app: the app may show a blank page or relaunch the helper.\n\n" }
+    info += "Only your own processes can be quit here. Nothing else on your Mac is touched."
+    a.informativeText = info
+    a.alertStyle = .warning
+    a.addButton(withTitle: "Quit")
+    a.addButton(withTitle: "Force quit")
+    a.addButton(withTitle: "Cancel")
+    NSApp.activate(ignoringOtherApps: true)
+    let r = a.runModal()
+    guard r != .alertThirdButtonReturn else { return }
+    signalProcs(p.pids, force: r == .alertSecondButtonReturn)
+    if r == .alertFirstButtonReturn {      // a polite quit that is ignored after 4 seconds is left alone and reported by the list
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { done() }
+    } else { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { done() } }
 }
 
 func sysctlInt(_ name: String) -> Int32? {
@@ -2575,19 +2647,45 @@ final class Perf: ObservableObject {
         }
         var by: [String: PerfProc] = [:]
         var cCPU = 0.0, cRSS = 0, cCount = 0
-        for l in runText("/bin/ps", ["-axco", "pid=,%cpu=,rss=,command="]).split(separator: "\n") {
-            let parts = l.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-            guard parts.count == 4, let pid = Int(parts[0]), let cpu = Double(parts[1]), let rss = Int(parts[2]) else { continue }
-            let name = String(parts[3]).trimmingCharacters(in: .whitespaces)
+        let myUID = Int(getuid())
+        for l in runText("/bin/ps", ["-axco", "pid=,uid=,%cpu=,rss=,command="]).split(separator: "\n") {
+            let parts = l.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+            guard parts.count == 5, let pid = Int(parts[0]), let uid = Int(parts[1]), let cpu = Double(parts[2]), let rss = Int(parts[3]) else { continue }
+            let name = String(parts[4]).trimmingCharacters(in: .whitespaces)
             if name == "ps" || name == "CodeBeacon" || name == "CodeBeaconDev" { continue }
             let isClaude = claudePids.contains(pid) || name.lowercased().hasPrefix("claude")
             var e = by[name] ?? PerfProc(name: name, cpu: 0, rssKB: 0, count: 0, claude: false)
             e.cpu += cpu; e.rssKB += rss; e.count += 1; e.claude = e.claude || isClaude
+            if uid == myUID && !protectedProcs.contains(name) { e.pids.append(pid) }
             by[name] = e
             if isClaude { cCPU += cpu; cRSS += rss; cCount += 1 }
         }
         let all = Array(by.values).sorted { $0.cpu + Double($0.rssKB) / 1e6 > $1.cpu + Double($1.rssKB) / 1e6 }
         return (Array(all.prefix(60)), cCount, cliPids.count, cCPU, cRSS)
+    }
+}
+
+/// A menu row with a slider for how long the pointer must rest on a docked edge before the panel opens (0 = instantly).
+final class DelaySliderView: NSView {
+    let title = NSTextField(labelWithString: "")
+    let slider = NSSlider(value: 0, minValue: 0, maxValue: 5, target: nil, action: nil)
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 230, height: 50))
+        title.font = .menuFont(ofSize: 13); title.frame = NSRect(x: 14, y: 28, width: 200, height: 17)
+        slider.frame = NSRect(x: 14, y: 6, width: 202, height: 20)
+        slider.isContinuous = true; slider.target = self; slider.action = #selector(changed)
+        slider.doubleValue = UserDefaults.standard.double(forKey: "openDelay")
+        addSubview(title); addSubview(slider); refresh()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    func refresh() {
+        let d = UserDefaults.standard.double(forKey: "openDelay")
+        title.stringValue = d <= 0 ? "Open delay (docked): Instant" : String(format: "Open delay (docked): %.1f s", d)
+    }
+    @objc func changed() {
+        let v = (slider.doubleValue * 10).rounded() / 10
+        UserDefaults.standard.set(v, forKey: "openDelay")
+        refresh()
     }
 }
 
@@ -2620,6 +2718,7 @@ struct Spark: View {
 struct PerfCard: View {
     @ObservedObject var perf: Perf
     @State private var byCPU = true
+    @State private var info: String? = nil
 
     func level(_ f: Double, warn: Double = 0.7, bad: Double = 0.9) -> Color { f > bad ? Tone.need : f > warn ? Tone.run : Tone.info }
     func levelText(_ f: Double, warn: Double = 0.7, bad: Double = 0.9) -> Color { f > bad ? Tone.needText : f > warn ? Tone.runText : Color.primary }
@@ -2649,10 +2748,19 @@ struct PerfCard: View {
                 tile("Memory", String(format: "%.0f%%", perf.memFrac * 100), "\(gb(perf.memUsed)) of \(String(format: "%.0f", perf.memTotal / 1e9)) GB", perf.memHist, perf.memFrac, levelText(perf.memFrac, warn: 0.8, bad: 0.92))
             }
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], alignment: .leading, spacing: 6) {
-                fact("Swap used", gb(perf.swapUsed), perf.swapUsed > 6e9 ? Tone.runText : Color.primary)
-                fact("Disk free", freeDiskGB().map { String(format: "%.0f GB", $0) } ?? "–", (freeDiskGB() ?? 100) < 50 ? Tone.needText : Color.primary)
-                fact("Mem pressure", pressureName, pressureColor)
-                fact("Thermal", thermalName, thermalColor)
+                fact("Swap used", gb(perf.swapUsed), perf.swapUsed > 6e9 ? Tone.runText : Color.primary, key: "swap")
+                fact("Disk free", freeDiskGB().map { String(format: "%.0f GB", $0) } ?? "–", (freeDiskGB() ?? 100) < 50 ? Tone.needText : Color.primary, key: "disk")
+                fact("Mem pressure", pressureName, pressureColor, key: "pressure")
+                fact("Thermal", thermalName, thermalColor, key: "thermal")
+            }
+            if let k = info, let t = Self.explain[k] {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(t.title).font(.ui(11.5, .semibold))
+                    Text(t.body).font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Tone.info.opacity(0.12)))
+                .transition(.opacity)
             }
             Hairline()
             claudeBlock
@@ -2680,9 +2788,21 @@ struct PerfCard: View {
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.primary.opacity(0.06)))
     }
 
-    func fact(_ label: String, _ value: String, _ color: Color) -> some View {
+    static let explain: [String: (title: String, body: String)] = [
+        "pressure": ("Memory pressure", "How hard your Mac is working to find free memory, not how full it is. Normal: plenty of room. Warning: it is compressing memory and may start using disk (swap), so things can feel slower. Critical: it is struggling. Close big apps or quit the heaviest processes below."),
+        "swap": ("Swap used", "When memory fills up, macOS parks the least-used data on your disk. A few GB is fine. A lot, together with Warning or Critical pressure, means you are short on memory and apps will feel sluggish."),
+        "disk": ("Disk free", "Space left on your startup disk. macOS needs room for swap and updates. Under about 20 GB can cause slowdowns; Storage › Purge leftovers can free space."),
+        "thermal": ("Thermal state", "How hot the chip is running. Nominal and Fair are normal. Serious or Critical means the Mac is slowing itself down to cool off.")]
+
+    func fact(_ label: String, _ value: String, _ color: Color, key: String? = nil) -> some View {
         HStack(spacing: 6) {
-            Text(label).font(.ui(11)).foregroundStyle(Color.secondary).lineLimit(1)
+            Text(label).font(.ui(11)).foregroundStyle(Color.secondary).lineLimit(1).fixedSize().layoutPriority(1)
+            if let key = key {
+                Button { withAnimation(.easeOut(duration: 0.15)) { info = info == key ? nil : key } } label: {
+                    Image(systemName: info == key ? "info.circle.fill" : "info.circle").font(.system(size: 10.5))
+                        .foregroundStyle(info == key ? Tone.infoText : Color.secondary.opacity(0.7)).frame(width: 14, height: 14).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("What does this mean?")
+            }
             Spacer(minLength: 2)
             Text(value).font(.num(11, .semibold)).foregroundStyle(color).lineLimit(1)
         }
@@ -2722,6 +2842,13 @@ struct PerfCard: View {
                     Spacer(minLength: 4)
                     Text(String(format: "%.0f%%", p.cpu)).font(.num(11, byCPU ? .semibold : .regular)).foregroundStyle(byCPU ? Color.primary : Color.secondary).frame(width: 44, alignment: .trailing)
                     Text(sizeStr(p.rssKB)).font(.num(11, byCPU ? .regular : .semibold)).foregroundStyle(byCPU ? Color.secondary : Color.primary).frame(width: 62, alignment: .trailing)
+                    if p.pids.isEmpty {
+                        Color.clear.frame(width: 16, height: 16)
+                    } else {
+                        Button { confirmQuit(p) { perf.sample() } } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(Color.secondary.opacity(0.65)).frame(width: 16, height: 16).contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("Quit \(p.name)…")
+                    }
                 }
             }
         }
@@ -2730,7 +2857,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.5"
+let appVersion = "0.6"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -2965,11 +3092,21 @@ struct Board: View {
         Color.clear.overlay(alignment: prefs.dock == -1 ? .topTrailing : .topLeading) {
             VStack(alignment: .leading, spacing: 12) {
                 header(working.count, action.count)
+                if perf.pinned && perf.show && !prefs.rendSlim {          // pinned: part of the panel, everything else moves down
+                    PerfCard(perf: perf).transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 updateBanner
                 toast
-                Segmented(items: [("bubble.left.and.bubble.right.fill", "Chats"),
-                                  ("internaldrive.fill", store.totalKB > 0 ? "Storage · \(sizeStr(store.totalKB))" : "Storage")],
-                          sel: Binding(get: { prefs.tab }, set: { prefs.tab = $0 }))
+                Segmented(items: [("bubble.left.and.bubble.right.fill", "Chats"), ("internaldrive.fill", "Storage")],
+                          sel: Binding(get: { prefs.tab }, set: { prefs.tab = $0 }),
+                          subs: [AnyView(Text("\(working.count + action.count) active · \(completed.count) done")),
+                                 AnyView(HStack(spacing: 3) {
+                                    Image(systemName: "sparkle").font(.system(size: 9, weight: .bold)).foregroundStyle(Color(red: 0.85, green: 0.47, blue: 0.34))
+                                    Text(store.totalKB > 0 ? sizeStr(store.totalKB) : "…")
+                                    Text("·")
+                                    Image(systemName: "internaldrive").font(.system(size: 9, weight: .medium))
+                                    Text(freeDiskGB().map { String(format: "%.0f GB free", $0) } ?? "—")
+                                 })])
                 ScrollView(showsIndicators: false) { content(working, action, completed).padding(.vertical, 6) }.id(prefs.tab).mask(fade)
                 HStack(spacing: 6) {
                     CreditLink()
@@ -2980,17 +3117,18 @@ struct Board: View {
             .opacity(prefs.rendSlim ? 0 : 1).allowsHitTesting(!prefs.rendSlim)
             .animation(prefs.rendSlim ? .easeIn(duration: 0.2) : nil, value: prefs.rendSlim)
             .overlay(alignment: .topLeading) {
-                if perf.show && !prefs.rendSlim {
+                if perf.show && !perf.pinned && !prefs.rendSlim {
                     PerfCard(perf: perf).padding(.horizontal, 14).padding(.top, 62)
                         .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topTrailing)))
                 }
             }
             .animation(.easeOut(duration: 0.16), value: perf.show)
+            .animation(.easeOut(duration: 0.2), value: perf.pinned)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .topTrailing) {
-            if prefs.rendSlim {
-                strip(working.count, action.count)
+        .overlay(alignment: prefs.isHoriz ? .center : .topTrailing) {
+            if prefs.rendSlim && !prefs.isPop {
+                Group { if prefs.isHoriz { stripH(working.count, action.count) } else { strip(working.count, action.count) } }
                     .movable(prefs.dock == 0, onClick: { prefs.collapsed = false })
                     .help(prefs.dock == 0 ? "Click to expand · drag to move" : "")
                     .transition(.opacity)
@@ -3006,12 +3144,14 @@ struct Board: View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let tb: CGFloat = prefs.dock == 1 ? -(radius + 6) : 0           // docked: only the inner corners show
         let lb: CGFloat = prefs.dock == -1 ? -(radius + 6) : 0
+        let bb: CGFloat = prefs.dock == 2 ? -(radius + 6) : 0           // bottom shelf: only the top corners show
+        let ub: CGFloat = prefs.dock == -2 ? -(radius + 6) : 0          // top shelf: only the bottom corners show
         if #available(macOS 26.0, *) {
-            Color.clear.glassEffect(.regular, in: shape).padding(.trailing, tb).padding(.leading, lb)
+            Color.clear.glassEffect(.regular, in: shape).padding(.trailing, tb).padding(.leading, lb).padding(.bottom, bb).padding(.top, ub)
         } else {
             shape.fill(.regularMaterial)
                 .overlay(shape.stroke(Color.primary.opacity(0.12), lineWidth: 1))
-                .padding(.trailing, tb).padding(.leading, lb)
+                .padding(.trailing, tb).padding(.leading, lb).padding(.bottom, bb).padding(.top, ub)
         }
     }
 
@@ -3043,15 +3183,13 @@ struct Board: View {
                                onHover: { perf.hover(icon: $0) }) { perf.togglePin() }
                     if prefs.dock == 0 {
                         IconButton(symbol: "arrow.down.right.and.arrow.up.left", help: "Shrink to a small pill") { prefs.collapsed = true }
-                        IconButton(symbol: "sidebar.left", help: "Dock to the left edge. It flies out when you hover.") { prefs.dock = -1 }
-                        IconButton(symbol: "sidebar.right", help: "Dock to the right edge. It flies out when you hover.") { prefs.dock = 1 }
                     } else {
-                        IconButton(symbol: prefs.dock == 1 ? "sidebar.trailing" : "sidebar.leading",
-                                   help: prefs.collapsed ? "Keep open" : "Auto-hide to a slim strip") { prefs.collapsed.toggle() }
-                        IconButton(symbol: "arrow.left.and.right",
-                                   help: prefs.dock == 1 ? "Move to the left edge" : "Move to the right edge") { prefs.dock = -prefs.dock }
-                        IconButton(symbol: "macwindow", help: "Float freely. Drag it anywhere.") { prefs.collapsed = false; prefs.dock = 0 }
+                        // Pin: keep the panel open. Edge docks: stop auto-hiding. Dock icon / menu bar: stay open until unpinned.
+                        let pinned = prefs.isPop ? prefs.stay : !prefs.collapsed
+                        IconButton(symbol: pinned ? "pin.fill" : "pin", help: pinned ? "Pinned open. Click to let it hide again." : "Pin it open so it stays",
+                                   on: pinned) { if prefs.isPop { prefs.stay.toggle() } else { prefs.collapsed.toggle() } }
                     }
+                    IconButton(symbol: "gearshape", help: "Options: float, dock to an edge, the Dock icon or the menu bar") { prefs.showDockMenu?() }
                 }
             }
         }
@@ -3158,6 +3296,26 @@ struct Board: View {
             }
             Spacer()
         }.padding(.top, 18).frame(width: 44).frame(maxHeight: .infinity)
+    }
+
+    /// The slim strip for a bottom or top shelf: counts side by side, then one dot per chat.
+    func stripH(_ w: Int, _ a: Int) -> some View {
+        HStack(spacing: 9) {
+            HStack(spacing: 3) {
+                Image(systemName: "bolt.fill").font(.ui(9, .semibold))
+                Text("\(w)").font(.num(13, .semibold))
+            }.foregroundStyle(w == 0 ? Color.secondary : Tone.runText)
+            HStack(spacing: 3) {
+                Image(systemName: "bell.fill").font(.ui(9, .semibold))
+                Text("\(a)").font(.num(13, .semibold))
+            }.foregroundStyle(a == 0 ? Color.secondary : Tone.needText)
+            Capsule().fill(Color.primary.opacity(0.14)).frame(width: 1, height: 14)
+            HStack(spacing: 5) {
+                ForEach(Array(store.chats.prefix(12))) { c in
+                    Circle().fill(c.status == .done ? Tone.done.opacity(c.isNew ? 1 : 0.4) : Tone.of(c.status)).frame(width: 8, height: 8)
+                }
+            }
+        }.padding(.horizontal, 14).frame(height: 34)
     }
 
     func stripCount(_ n: Int, _ symbol: String, _ color: Color) -> some View {
@@ -3423,6 +3581,86 @@ final class PurgeWindowController {
     }
 }
 
+/// A menu item that runs a closure.
+final class BlockItem: NSMenuItem {
+    var block: (() -> Void)?
+    @objc func fire() { block?() }
+}
+func blockItem(_ title: String, on: Bool = false, enabled: Bool = true, _ b: @escaping () -> Void) -> NSMenuItem {
+    let i = BlockItem(title: title, action: enabled ? #selector(BlockItem.fire) : nil, keyEquivalent: "")
+    i.target = i; i.block = b; i.state = on ? .on : .off
+    return i
+}
+
+/// Where our icon sits in the Dock. Asks the Dock itself through the Accessibility API, so it needs that permission.
+enum DockIcon {
+    static var cached: NSRect?
+    static var at = Date.distantPast
+    static var busy = false
+    /// Never blocks the pointer: the Dock is asked on a background thread and the last answer is returned.
+    static func frame() -> NSRect? {
+        guard AXIsProcessTrusted() else { return nil }
+        if !busy && Date().timeIntervalSince(at) > 0.5 {
+            busy = true; at = Date()
+            DispatchQueue.global(qos: .userInteractive).async {
+                let r = lookup()
+                DispatchQueue.main.async { cached = r; busy = false }
+            }
+        }
+        return cached
+    }
+    static func attr(_ e: AXUIElement, _ a: CFString) -> CFTypeRef? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(e, a, &v) == .success ? v : nil
+    }
+    static func lookup() -> NSRect? {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return nil }
+        let root = AXUIElementCreateApplication(dock.processIdentifier)
+        let name = ProcessInfo.processInfo.processName
+        for list in (attr(root, kAXChildrenAttribute as CFString) as? [AXUIElement]) ?? [] {
+            for it in (attr(list, kAXChildrenAttribute as CFString) as? [AXUIElement]) ?? [] {
+                guard (attr(it, kAXTitleAttribute as CFString) as? String) == name else { continue }
+                var p = CGPoint.zero, sz = CGSize.zero
+                guard let pv = attr(it, kAXPositionAttribute as CFString), let sv = attr(it, kAXSizeAttribute as CFString),
+                      AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &sz) else { continue }
+                let top = NSScreen.screens.first?.frame.height ?? 0     // Accessibility counts from the top-left of the main screen
+                return NSRect(x: p.x, y: top - p.y - sz.height, width: sz.width, height: sz.height)
+            }
+        }
+        return nil
+    }
+}
+
+/// The Dock icon: a dark glass tile with the beacon, the running count at the bottom left and the "needs you" count at the bottom right.
+final class TileView: NSView {
+    var running = 0, need = 0
+    override func draw(_ dirty: NSRect) {
+        let b = bounds.insetBy(dx: bounds.width * 0.05, dy: bounds.width * 0.05)
+        let path = NSBezierPath(roundedRect: b, xRadius: b.width * 0.225, yRadius: b.width * 0.225)
+        NSGradient(colors: [NSColor(red: 0.20, green: 0.23, blue: 0.31, alpha: 1), NSColor(red: 0.05, green: 0.06, blue: 0.10, alpha: 1)])?.draw(in: path, angle: -90)
+        NSColor(white: 1, alpha: 0.16).setStroke(); path.lineWidth = 1.2; path.stroke()
+        let cfg = NSImage.SymbolConfiguration(pointSize: b.width * 0.40, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor(red: 0.30, green: 0.86, blue: 0.56, alpha: 1)]))
+        if let img = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
+            let sz = img.size
+            img.draw(in: NSRect(x: b.midX - sz.width / 2, y: b.midY - sz.height / 2 + b.height * 0.07, width: sz.width, height: sz.height))
+        }
+        let font = NSFont.systemFont(ofSize: b.width * 0.19, weight: .bold)
+        func text(_ t: String, _ c: NSColor, left: Bool) {
+            let a: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: c]
+            let w = (t as NSString).size(withAttributes: a).width
+            (t as NSString).draw(at: NSPoint(x: left ? b.minX + b.width * 0.12 : b.maxX - b.width * 0.12 - w, y: b.minY + b.height * 0.07), withAttributes: a)
+        }
+        if running > 0 { text("\(running)", NSColor(red: 0.30, green: 0.86, blue: 0.56, alpha: 1), left: true) }
+        if need > 0 { text("\(need)", NSColor(red: 1.0, green: 0.62, blue: 0.20, alpha: 1), left: false) }
+    }
+    func snapshot() -> NSImage {
+        let img = NSImage(size: bounds.size)
+        img.lockFocus(); draw(bounds); img.unlockFocus()
+        return img
+    }
+}
+
 final class Panel: NSPanel {
     override var canBecomeKey: Bool { false }
 }
@@ -3438,6 +3676,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var fullHeight: CGFloat = 620
     var animUntil = Date.distantPast
     var lastDock = 0
+    var popShown = false, hidingPop = false, overTrigger = false
+    var lastTile = (-1, -1)
+    var axAsked = false
+    var monitors: [Any] = []
+    let tile = TileView(frame: NSRect(x: 0, y: 0, width: 128, height: 128))
     let purgeWindow = PurgeWindowController()
     let ud = UserDefaults.standard
 
@@ -3462,12 +3705,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let nw = store.chats.filter { $0.status == .working }.count, na = store.chats.filter { $0.status == .action }.count
         item?.button?.title = nw + na == 0 ? "" : " " + [nw > 0 ? "\(nw)" : nil, na > 0 ? "\(na)!" : nil].compactMap { $0 }.joined(separator: " · ")
         item?.button?.toolTip = "\(nw) running · \(na) need you"
+        refreshTile(nw, na)
         guard Date() >= animUntil else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) { [weak self] in self?.layout() }; return }
+        if lastDock != prefs.dock {
+            applyDockPolicy()
+            if prefs.dock == 3 && !AXIsProcessTrusted() && !axAsked { axAsked = true; askAccessibility() }
+            if prefs.dock != 3 { DockIcon.cached = nil }
+        }
         let modeChanged = lastDock != prefs.dock
         lastDock = prefs.dock
         if prefs.dock != 0 { layoutDocked(); return }
         panel.styleMask.insert(.resizable)
         panel.isMovableByWindowBackground = true
+        popShown = false
+        if !panel.isVisible || panel.alphaValue < 1 { panel.alphaValue = 1; panel.orderFrontRegardless() }
         let size = wantedSize()
         if !modeChanged && abs(panel.frame.width - size.width) < 0.5 && abs(panel.frame.height - size.height) < 0.5 { applyLimits(size); return }
         let vf = visible
@@ -3490,12 +3741,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Docked to a screen edge: full height with a small inset, slim strip or full panel, sliding between the two.
+    func screenFor(_ r: NSRect?) -> NSScreen {
+        if let r = r, let sc = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: r.midX, y: r.midY)) }) { return sc }
+        return panel?.screen ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    /// The thing the pop-up hangs from: the menu bar icon, or our icon in the Dock.
+    func triggerRect() -> NSRect? {
+        prefs.dock == 4 ? item.button?.window?.frame : DockIcon.frame()
+    }
+
+    /// Where the panel opens in the two pop-up modes.
+    func popFrame() -> NSRect {
+        let r = triggerRect()
+        let sc = screenFor(r), vf = sc.visibleFrame, sf = sc.frame
+        let w: CGFloat = 330, h = min(max(fullHeight, 460), vf.height - 24)
+        func cx(_ v: CGFloat) -> CGFloat { min(max(v, vf.minX + 6), vf.maxX - w - 6) }
+        func cy(_ v: CGFloat) -> CGFloat { min(max(v, vf.minY + 6), vf.maxY - h - 6) }
+        if prefs.dock == 4 { return NSRect(x: cx((r?.midX ?? vf.maxX - 120) - w / 2), y: vf.maxY - h - 4, width: w, height: h) }
+        if vf.minX - sf.minX > 20 { return NSRect(x: vf.minX + 4, y: cy((r?.midY ?? vf.midY) - h / 2), width: w, height: h) }      // Dock on the left
+        if sf.maxX - vf.maxX > 20 { return NSRect(x: vf.maxX - w - 4, y: cy((r?.midY ?? vf.midY) - h / 2), width: w, height: h) } // Dock on the right
+        return NSRect(x: cx((r?.midX ?? vf.midX) - w / 2), y: vf.minY + 4, width: w, height: h)                                    // Dock at the bottom
+    }
+
+    /// Dock icon / menu bar mode: the panel only exists while the pointer is on the trigger (or the panel); it fades in and out.
+    func layoutPop() {
+        if prefs.slim {
+            guard panel.isVisible, !hidingPop else { return }
+            hidingPop = true
+            NSAnimationContext.runAnimationGroup({ ctx in ctx.duration = 0.18; panel.animator().alphaValue = 0 }) { [weak self] in
+                guard let self = self else { return }
+                self.hidingPop = false
+                if self.prefs.slim { self.panel.orderOut(nil); self.popShown = false } else { self.panel.alphaValue = 1 }
+            }
+            return
+        }
+        if hidingPop { return }
+        if panel.isVisible && popShown { return }
+        panel.styleMask.remove(.resizable)
+        panel.isMovableByWindowBackground = false
+        panel.minSize = NSSize(width: 1, height: 1); panel.maxSize = NSSize(width: 10000, height: 10000)
+        panel.setFrame(popFrame(), display: true, animate: false)
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        popShown = true
+        NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.16; panel.animator().alphaValue = 1 }
+    }
+
+    /// Docked to a screen edge. Left/right: full height with a small inset. Bottom/top: a shelf, a small pill that rises into the full panel.
     func layoutDocked() {
+        if prefs.isPop { layoutPop(); return }
+        popShown = false
+        if !panel.isVisible || panel.alphaValue < 1 { panel.alphaValue = 1; panel.orderFrontRegardless() }
         let vf = visible
-        let w: CGFloat = prefs.slim ? 44 : 330, inset: CGFloat = 8
-        let x = prefs.dock == 1 ? vf.maxX - w : vf.minX
-        let target = NSRect(x: x, y: vf.minY + inset, width: w, height: vf.height - 2 * inset)
+        let full = !prefs.slim
+        let target: NSRect
+        if prefs.isHoriz {
+            let w: CGFloat = full ? 330 : CGFloat(96 + 13 * min(max(store.chats.count, 3), 12))
+            let h: CGFloat = full ? min(max(fullHeight, 460), vf.height - 24) : 34
+            let c = (ud.object(forKey: "edgeX") as? Double).map { CGFloat($0) } ?? vf.midX
+            let x = min(max(c - w / 2, vf.minX + 8), vf.maxX - w - 8)
+            target = NSRect(x: x, y: prefs.dock == 2 ? vf.minY : vf.maxY - h, width: w, height: h)
+        } else {
+            let w: CGFloat = full ? 330 : 44, inset: CGFloat = 8
+            target = NSRect(x: prefs.dock == 1 ? vf.maxX - w : vf.minX, y: vf.minY + inset, width: w, height: vf.height - 2 * inset)
+        }
         panel.styleMask.remove(.resizable)
         panel.isMovableByWindowBackground = false
         let f = panel.frame
@@ -3544,6 +3854,160 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         place()
         remember()
     }
+    func setDock(_ n: Int) {
+        if n == 0 { prefs.collapsed = false }
+        else if (n == 2 || n == -2) && prefs.dock != n { prefs.collapsed = true }     // shelves start tucked away
+        prefs.dock = n
+    }
+
+    /// Every place the panel can live.
+    func positionMenu() -> NSMenu {
+        let m = NSMenu()
+        let d = prefs.dock
+        m.addItem(blockItem("Float freely", on: d == 0) { [weak self] in self?.setDock(0) })
+        m.addItem(blockItem("Left edge", on: d == -1) { [weak self] in self?.setDock(-1) })
+        m.addItem(blockItem("Right edge", on: d == 1) { [weak self] in self?.setDock(1) })
+        m.addItem(blockItem("Bottom edge, just above the Dock", on: d == 2) { [weak self] in self?.setDock(2) })
+        m.addItem(blockItem("Top edge", on: d == -2) { [weak self] in self?.setDock(-2) })
+        m.addItem(.separator())
+        m.addItem(blockItem("Pops up from the Dock icon", on: d == 3) { [weak self] in self?.setDock(3) })
+        m.addItem(blockItem("Drops down from the menu bar", on: d == 4) { [weak self] in self?.setDock(4) })
+        return m
+    }
+
+    func buildMenu() -> NSMenu {
+        let menu = NSMenu()
+        if !prefs.isPop { menu.addItem(withTitle: "Shrink / Expand", action: #selector(toggleCollapse), keyEquivalent: "").target = self }
+        let pos = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
+        pos.submenu = positionMenu()
+        menu.addItem(pos)
+        menu.addItem(blockItem("Show in the Dock", on: ud.bool(forKey: "showDockIcon") || prefs.dock == 3, enabled: prefs.dock != 3) { [weak self] in
+            guard let self = self else { return }
+            self.ud.set(!self.ud.bool(forKey: "showDockIcon"), forKey: "showDockIcon")
+            self.applyDockPolicy()
+        })
+        if prefs.dock == 3 && !AXIsProcessTrusted() {
+            menu.addItem(blockItem("Allow Accessibility so hovering the Dock icon works…") { [weak self] in self?.askAccessibility() })
+        }
+        menu.addItem(withTitle: "Reset Position", action: #selector(resetPosition), keyEquivalent: "").target = self
+        let delayItem = NSMenuItem()
+        delayItem.view = DelaySliderView()
+        menu.addItem(delayItem)
+        menu.addItem(.separator())
+        let about = menu.addItem(withTitle: "Code Beacon \(appVersion)", action: nil, keyEquivalent: ""); about.isEnabled = false
+        menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Code Beacon", action: #selector(quit), keyEquivalent: "q").target = self
+        return menu
+    }
+
+    func showPositionMenu() { positionMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
+
+    @objc func statusClicked(_ sender: Any?) {
+        let e = NSApp.currentEvent
+        let right = e?.type == .rightMouseUp || (e?.modifierFlags.contains(.control) ?? false)
+        if prefs.dock == 4 && !right {                      // menu bar mode: a click opens the panel; right-click gives the menu
+            prefs.hoverWork?.cancel()
+            prefs.hovering = true
+            return
+        }
+        item.menu = buildMenu()
+        item.button?.performClick(nil)
+        DispatchQueue.main.async { [weak self] in self?.item.menu = nil }
+    }
+
+    // MARK: Dock icon
+
+    func applyDockPolicy() {
+        let want = ud.bool(forKey: "showDockIcon") || prefs.dock == 3
+        let regular = NSApp.activationPolicy() == .regular
+        if want != regular {
+            NSApp.setActivationPolicy(want ? .regular : .accessory)
+            if !prefs.isPop { panel.alphaValue = 1; panel.orderFrontRegardless() }
+        }
+        if want {
+            if NSApp.dockTile.contentView == nil { NSApp.dockTile.contentView = tile; NSApp.applicationIconImage = tile.snapshot() }
+            lastTile = (-1, -1)
+            let nw = store.chats.filter { $0.status == .working }.count, na = store.chats.filter { $0.status == .action }.count
+            refreshTile(nw, na)
+        } else {
+            NSApp.dockTile.badgeLabel = nil
+        }
+    }
+
+    func refreshTile(_ w: Int, _ a: Int) {
+        guard NSApp.activationPolicy() == .regular, lastTile != (w, a) else { return }
+        lastTile = (w, a)
+        tile.running = w; tile.need = a; tile.needsDisplay = true
+        NSApp.dockTile.badgeLabel = a > 0 ? "\(a)" : nil
+        NSApp.dockTile.display()
+    }
+
+    func askAccessibility() {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(u) }
+    }
+
+    /// Right-click on the Dock icon: every chat with its state; pick one to open it in Claude.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let m = NSMenu()
+        let nw = store.chats.filter { $0.status == .working }.count, na = store.chats.filter { $0.status == .action }.count
+        let head = m.addItem(withTitle: nw + na == 0 ? "All quiet" : "\(nw) running · \(na) need you", action: nil, keyEquivalent: "")
+        head.isEnabled = false
+        let live = store.chats.filter { $0.status != .done } + store.chats.filter { $0.status == .done }.prefix(5)
+        if !live.isEmpty { m.addItem(.separator()) }
+        for c in live.prefix(14) {
+            let mark = c.status == .working ? "●  " : c.status == .action ? "▲  " : "✓  "
+            let t = c.title.count > 44 ? String(c.title.prefix(43)) + "…" : c.title
+            m.addItem(blockItem(mark + t) { if let u = URL(string: "claude://claude.ai/epitaxy/\(c.id)") { NSWorkspace.shared.open(u) } })
+        }
+        m.addItem(.separator())
+        if prefs.isPop { m.addItem(blockItem("Show Panel") { [weak self] in self?.prefs.hoverWork?.cancel(); self?.prefs.hovering = true }) }
+        let pos = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
+        pos.submenu = positionMenu()
+        m.addItem(pos)
+        return m
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if prefs.isPop { prefs.hoverWork?.cancel(); prefs.hovering = true }
+        else if !panel.isVisible { panel.orderFrontRegardless() }
+        return false
+    }
+
+    // MARK: Pointer watching for the pop-up modes
+
+    func pointerOnPanelOrTrigger() -> Bool {
+        let m = NSEvent.mouseLocation
+        if panel.isVisible && panel.frame.insetBy(dx: -6, dy: -6).contains(m) { return true }
+        if prefs.isPop, let r = triggerRect() { return r.insetBy(dx: -3, dy: -3).contains(m) }
+        return false
+    }
+
+    func mouseMoved() {
+        guard prefs.isPop else { overTrigger = false; return }
+        let m = NSEvent.mouseLocation
+        var over = false
+        if prefs.dock == 4 {
+            if let r = item.button?.window?.frame { over = r.insetBy(dx: -2, dy: -2).contains(m) }
+        } else if AXIsProcessTrusted(), let sc = NSScreen.screens.first(where: { $0.frame.contains(m) }) {
+            let f = sc.frame
+            if m.y - f.minY < 150 || m.x - f.minX < 150 || f.maxX - m.x < 150 {     // only ask the Dock when the pointer is near an edge
+                if let r = DockIcon.frame() { over = r.contains(m) }
+            }
+        }
+        if over != overTrigger { overTrigger = over; prefs.setHover(over) }
+    }
+
+    func startPointerWatch() {
+        prefs.keepOpen = { [weak self] in (self?.prefs.stay ?? false) || (self?.pointerOnPanelOrTrigger() ?? false) }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: { [weak self] _ in self?.mouseMoved() }) { monitors.append(g) }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
+            guard let self = self, self.prefs.isPop, self.prefs.hovering, !self.prefs.stay, !self.pointerOnPanelOrTrigger() else { return }
+            self.prefs.hoverWork?.cancel(); self.prefs.hovering = false
+        }) { monitors.append(g) }
+    }
+
     @objc func checkUpdates() { updater.check(manual: true) }
     @objc func quit() { NSApp.terminate(nil) }
 
@@ -3571,19 +4035,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "Code Beacon")
         item.button?.imagePosition = .imageLeading
-        let menu = NSMenu()
-        menu.addItem(withTitle: "Shrink / Expand", action: #selector(toggleCollapse), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Float Freely", action: #selector(floatFree), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Dock to Left Edge", action: #selector(dockLeft), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Dock to Right Edge", action: #selector(dockRight), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Reset Position", action: #selector(resetPosition), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        let about = menu.addItem(withTitle: "Code Beacon \(appVersion)", action: nil, keyEquivalent: ""); about.isEnabled = false
-        menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Code Beacon", action: #selector(quit), keyEquivalent: "q").target = self
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(statusClicked(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        prefs.showDockMenu = { [weak self] in self?.showPositionMenu() }
+        let mainMenu = NSMenu(), appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Code Beacon", action: #selector(quit), keyEquivalent: "q").target = self
+        appItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
+        startPointerWatch()
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.layout() }
 
         purgeHandler = { [weak self] projects, title in
@@ -3593,9 +4055,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updater.say = { [weak self] in self?.store.say($0) }
         updater.start()
         lastDock = prefs.dock
+        applyDockPolicy()
+        if prefs.dock == 3 && !AXIsProcessTrusted() { axAsked = true; askAccessibility() }
         if prefs.dock == 0 { place() }
         layout()
-        panel.orderFrontRegardless()
+        if !prefs.isPop { panel.orderFrontRegardless() }
+        #if TESTMODES
+        let seq = [2, -2, 4, 3, 1, -1, 0]
+        for (i, m) in seq.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3 + Double(i) * 4) { [weak self] in
+                guard let self = self else { return }
+                let idx = [0: 0, -1: 1, 1: 2, 2: 3, -2: 4, 3: 6, 4: 7][m] ?? 0
+                self.positionMenu().performActionForItem(at: idx)
+                if m == 3 || m == 4 { DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.prefs.hovering = true } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    let line = "mode=\(m) dock=\(self.prefs.dock) slim=\(self.prefs.slim) visible=\(self.panel.isVisible) alpha=\(self.panel.alphaValue) frame=\(self.panel.frame) policy=\(NSApp.activationPolicy().rawValue)\n"
+                    if let h = FileHandle(forWritingAtPath: "/private/tmp/claude-501/modes.log") { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+                }
+            }
+        }
+        #endif
     }
 }
 

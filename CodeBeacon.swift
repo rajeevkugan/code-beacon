@@ -1003,6 +1003,76 @@ func buildClaudeIndex(root: String) -> ClaudeIndex {
     return idx
 }
 
+/// Names Claude's chats mention inside a folder like ~/Desktop (lowercased, with whatever followed the name on that line).
+func claudeMentions(dirFragment: String) -> [String] {
+    let fm = FileManager.default
+    let base = NSHomeDirectory() + "/.claude/projects"
+    let needle = Array(dirFragment.utf8)
+    let stop: Set<UInt8> = [0x22, 0x5c, 0x27, 0x3c, 0x3e, 0x7c, 0x60, 0x3b, 0x26, 0x0a, 0x0d, 0x09, 0x7d, 0x5d, 0x00]
+    var out = Set<String>()
+    for d in (try? fm.contentsOfDirectory(atPath: base)) ?? [] {
+        for f in (try? fm.contentsOfDirectory(atPath: base + "/" + d)) ?? [] where f.hasSuffix(".jsonl") {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: base + "/" + d + "/" + f), options: .alwaysMapped) else { continue }
+            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let b = raw.baseAddress else { return }
+                let n = raw.count; var off = 0
+                needle.withUnsafeBytes { nb in
+                    while off < n, let hit = memmem(b + off, n - off, nb.baseAddress!, needle.count) {
+                        let pos = b.distance(to: UnsafeRawPointer(hit)) + needle.count
+                        var bytes: [UInt8] = []; var i = pos
+                        while i < n, bytes.count < 120, !stop.contains(raw[i]) { bytes.append(raw[i]); i += 1 }
+                        if let str = String(bytes: bytes, encoding: .utf8), !str.isEmpty { out.insert(str.lowercased()) }
+                        off = pos
+                    }
+                }
+            }
+        }
+    }
+    return Array(out)
+}
+
+/// Finished videos Claude delivered to Desktop / Downloads (v1, v2 … v8): keeps the final or newest, lists the earlier cuts.
+/// Only files whose exact name appears in a Claude chat are considered, so your own videos there are never listed.
+func scanDelivered(live: String) -> PurgeScan {
+    let fm = FileManager.default
+    let vidExt: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm"]
+    let recent = Date().addingTimeInterval(-7200)
+    var items: [PurgeItem] = [], keeps: [PurgeKeep] = []
+    for dirName in ["Desktop", "Downloads"] {
+        let dir = NSHomeDirectory() + "/" + dirName
+        let mentions = claudeMentions(dirFragment: "/" + dirName + "/")
+        if mentions.isEmpty { continue }
+        typealias F = (path: String, name: String, kb: Int, mod: Date, ext: String)
+        var files: [F] = []
+        for n in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where !n.hasPrefix(".") {
+            let ext = (n as NSString).pathExtension.lowercased()
+            guard vidExt.contains(ext) else { continue }
+            let low = n.lowercased()
+            guard mentions.contains(where: { $0 == low || $0.hasPrefix(low) || $0.hasPrefix(low.replacingOccurrences(of: " ", with: "\\ ")) }) else { continue }
+            let path = dir + "/" + n
+            guard let at = try? fm.attributesOfItem(atPath: path) else { continue }
+            let bytes = (at[.size] as? UInt64) ?? 0
+            files.append((path, n, Int(bytes / 1024), (at[.modificationDate] as? Date) ?? .distantPast, ext))
+        }
+        var fam: [String: [F]] = [:]
+        for f in files where f.kb >= 1000 { fam[stemOf(f.name) + "|" + f.ext, default: []].append(f) }
+        func ver(_ n: String) -> Int {
+            let s = (n as NSString).deletingPathExtension.lowercased()
+            guard let r = s.range(of: "v(\\d+)$", options: .regularExpression) else { return -1 }
+            return Int(s[r].dropFirst()) ?? -1
+        }
+        for (_, g) in fam where g.count > 1 {
+            let best = g.first { hasWord(($0.name as NSString).deletingPathExtension, ["final"]) }
+                ?? g.max { (ver($0.name), $0.mod) < (ver($1.name), $1.mod) }!
+            keeps.append(PurgeKeep(path: best.path, kb: best.kb, isCover: false))
+            for f in g where f.path != best.path && (f.mod <= recent || f.mod < best.mod) {   // a newer cut exists, so this one is superseded even if made tonight
+                items.append(PurgeItem(path: f.path, kb: f.kb, isDir: false, kind: .olderVideos, project: dir, why: "older version, keeping \(best.name)", on: true))
+            }
+        }
+    }
+    return PurgeScan(items: items.sorted { $0.kb > $1.kb }, keeps: keeps, units: [], busy: [])
+}
+
 /// Whole-word match, so "test" flags "test-render" and "tests" but not "latest" or "contest".
 func hasWord(_ s: String, _ words: [String]) -> Bool {
     for tok in s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
@@ -1243,6 +1313,11 @@ final class PurgeModel: ObservableObject {
                 let r = scanPurge(p, live: live, index: idx, root: self.allowedRoot)
                 all.items += r.items; all.keeps += r.keeps; all.units += r.units; all.busy += r.busy
             }
+            if self.title.hasPrefix("All Claude") {
+                DispatchQueue.main.async { self.status = "Checking Desktop and Downloads for older cuts…" }
+                let r = scanDelivered(live: live)
+                all.items += r.items; all.keeps += r.keeps
+            }
             all.items.sort { $0.kb > $1.kb }
             DispatchQueue.main.async {
                 self.items = all.items; self.keeps = all.keeps; self.units = all.units; self.busy = all.busy
@@ -1280,7 +1355,8 @@ final class PurgeModel: ObservableObject {
 
     // MARK: doing it
     func purge() {
-        let todo = selected.filter { $0.path.hasPrefix(allowedRoot + "/") }
+        let home = NSHomeDirectory()
+        let todo = selected.filter { $0.path.hasPrefix(allowedRoot + "/") || $0.path.hasPrefix(home + "/Desktop/") || $0.path.hasPrefix(home + "/Downloads/") }
         if todo.isEmpty { return }
         phase = .purging; progress = 0; freedKB = 0; trashed = 0; failures = []
         let total = Double(todo.count)
@@ -2654,7 +2730,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.4"
+let appVersion = "0.5"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {

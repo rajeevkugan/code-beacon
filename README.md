@@ -33,6 +33,8 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
   - **Intermediate renders**: renders left by build tools such as Remotion.
   - **Test images**: check frames, previews, contact sheets and study screenshots.
   - **Frame dumps**: folders of numbered stills that can be pulled from the video again.
+  - **Delivered versions on Desktop / Downloads**: if Claude saved Day29-v1 … v8 there, the final (or highest version) is kept
+    and the earlier cuts are listed. Only files named in a Claude chat are considered.
   - **Duplicate files**: identical copies (compared by content); the one in your delivery folder is kept.
   - **Caches & build folders**: `node_modules`, build output, Python environments.
   - **Raw video and raw audio**: downloads, source footage, voice takes and music used in the mix. They can't be

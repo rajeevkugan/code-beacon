@@ -26,13 +26,15 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 - Shows how much disk your project folders use, by chat or by folder.
 - Tap a folder to see what's inside; magnifier = show in Finder, trash = move to Trash (you confirm first).
 - ✨ **Purge leftovers…** (on the Storage summary, or inside any project) opens a pop-up where you choose which kinds
-  of files to remove. It finds nine kinds, shows how much each would free, and lets you open any kind to untick single
+  of files to remove. It finds ten kinds, shows how much each would free, and lets you open any kind to untick single
   files:
   - **Test videos**: drafts, previews and samples.
   - **Older versions**: earlier cuts (v1, v2, voice-only) once a newer or final render exists.
   - **Intermediate renders**: renders left by build tools such as Remotion.
   - **Test images**: check frames, previews, contact sheets and study screenshots.
   - **Frame dumps**: folders of numbered stills that can be pulled from the video again.
+  - **Finished projects**: whole sub-project folders that are done (finished videos, nothing running, no chat working on
+    them, untouched for 15+ minutes). Their final render and cover are copied to Desktop › Code Beacon Finals first.
   - **Delivered versions on Desktop / Downloads**: if Claude saved Day29-v1 … v8 there, the final (or highest version) is kept
     and the earlier cuts are listed. Only files named in a Claude chat are considered.
   - **Duplicate files**: identical copies (compared by content); the one in your delivery folder is kept.
@@ -56,9 +58,9 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 - Or put it somewhere else (gear button in the header, or the menu bar item › Position):
   - **Left or right edge**: auto-hides to a slim strip of status dots and flies out when you hover.
   - **Bottom or top edge**: a small shelf pill (just above the Dock at the bottom) that rises into the full panel on hover.
-  - **Dock icon**: Code Beacon gets a Dock icon showing the running count and a red "needs you" badge. Hover the icon
-    and the panel pops up beside it (this needs Accessibility permission, which macOS asks for once; without it,
-    clicking the Dock icon still opens the panel). Right-click the icon for a list of your chats; pick one to open it.
+  - **Dock icon**: Code Beacon gets a Dock icon (the beacon-and-brackets icon, with running and needs-you counts) showing the running count and a red "needs you" badge. Hover the icon
+    and the panel grows out of it. Click the icon once and Code Beacon remembers where it sits; Accessibility permission
+    (optional, from the menu bar item) makes the tracking exact. Right-click the icon for a list of your chats; pick one to open it.
   - **Menu bar**: hover or click the menu bar item and the panel drops down. Right-click it for the menu.
 - **Pin** (header) keeps it open: it stops an edge dock from auto-hiding, or keeps a Dock icon / menu bar pop-up up
   until you unpin it.

@@ -866,7 +866,7 @@ func buildPlan(_ proj: String) -> Plan {
 // MARK: - Purge (choose what kinds of leftovers to remove; finals and source are always kept)
 
 enum PurgeKind: String, CaseIterable, Identifiable {
-    case finished, testVideos, olderVideos, intermediates, testImages, frames, duplicates, cache, rawVideo, rawAudio
+    case testVideos, olderVideos, intermediates, oldAudio, testImages, frames, duplicates, rawVideo, rawAudio, cache, finished
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -874,6 +874,7 @@ enum PurgeKind: String, CaseIterable, Identifiable {
         case .testVideos: return "Test videos"
         case .olderVideos: return "Older versions"
         case .intermediates: return "Intermediate renders"
+        case .oldAudio: return "Test & old audio"
         case .testImages: return "Test images"
         case .frames: return "Frame dumps"
         case .duplicates: return "Duplicate files"
@@ -884,10 +885,11 @@ enum PurgeKind: String, CaseIterable, Identifiable {
     }
     var blurb: String {
         switch self {
-        case .finished: return "Whole projects that are done: nothing running, nothing changed lately. Their final render and cover are copied to Desktop › Code Beacon Finals first."
+        case .finished: return "Entire folders, scripts and code included. Only the final render and cover are saved first (Desktop › Code Beacon Finals)."
         case .testVideos: return "Drafts, previews and samples rendered along the way."
         case .olderVideos: return "Earlier cuts (v1, voice-only…) once a newer or final render exists."
         case .intermediates: return "Renders left by build tools that the final was made from."
+        case .oldAudio: return "Test takes and earlier versions of voice or music files."
         case .testImages: return "Check frames, previews, contact sheets and study screenshots."
         case .frames: return "Folders of numbered stills that can be pulled from the video again."
         case .duplicates: return "Identical copies. The one in your delivery folder is kept."
@@ -902,6 +904,7 @@ enum PurgeKind: String, CaseIterable, Identifiable {
         case .testVideos: return "film"
         case .olderVideos: return "clock.arrow.circlepath"
         case .intermediates: return "gearshape.2"
+        case .oldAudio: return "waveform.badge.minus"
         case .testImages: return "photo"
         case .frames: return "rectangle.stack"
         case .duplicates: return "doc.on.doc"
@@ -911,10 +914,27 @@ enum PurgeKind: String, CaseIterable, Identifiable {
         }
     }
     /// Part of the Quick clean preset: leftovers that can be rebuilt or are superseded.
-    var quick: Bool { switch self { case .rawVideo, .rawAudio: return false; default: return true } }
-    /// Can't be re-created once gone.
-    var careful: Bool { !quick }
+    var quick: Bool { switch self { case .rawVideo, .rawAudio, .finished: return false; default: return true } }
+    /// The warning tag shown next to the title, if any.
+    var warning: String? {
+        switch self {
+        case .rawVideo, .rawAudio: return "can't be re-created"
+        case .finished: return "removes scripts too"
+        default: return nil
+        }
+    }
+    var careful: Bool { warning != nil }
+    /// Ticked in "What should Purge look for?" until the user changes it: old and test media only.
+    var onByDefault: Bool { switch self { case .rawVideo, .rawAudio, .cache, .finished: return false; default: return true } }
 }
+
+/// How the kinds are grouped on the first screen of the Purge window.
+let purgeGroups: [(title: String, note: String, kinds: [PurgeKind])] = [
+    ("Video", "", [.testVideos, .olderVideos, .intermediates]),
+    ("Audio", "", [.oldAudio]),
+    ("Images & copies", "", [.testImages, .frames, .duplicates]),
+    ("Off unless you turn them on", "These can be needed again.", [.rawVideo, .rawAudio, .cache, .finished]),
+]
 
 struct PurgeItem: Identifiable {
     let path: String
@@ -1124,7 +1144,7 @@ func sampleHash(_ path: String, _ bytes: Int) -> String? {
 
 /// Looks through one folder (a project, or an umbrella of projects) and sorts every leftover into a kind.
 /// Never flags: finals and covers, anything changed in the last 2 hours, code, documents, or site/app assets.
-func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: String = "", active: [String] = []) -> PurgeScan {
+func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: String = "", active: [String] = [], want: Set<PurgeKind> = Set(PurgeKind.allCases)) -> PurgeScan {
     let fm = FileManager.default
     let vidExt: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm"]
     let audExt: Set<String> = ["wav", "aif", "aiff", "flac", "m4a", "aac", "mp3", "ogg", "caf"]
@@ -1135,6 +1155,7 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
     let imgTestDirs: Set<String> = ["study", "tmp", "temp", "preview", "previews", "scratch", "review", "checks"]
     let rawDirs: Set<String> = ["download", "downloads", "raw", "source", "sources", "input", "inputs", "footage", "capture", "captures", "dl", "reference", "references", "stems", "voice", "voices", "takes"]
     let renderDirs: Set<String> = ["out", "output", "outputs", "export", "exports", "render", "renders"]
+    let codeExt: Set<String> = ["py", "js", "mjs", "ts", "tsx", "jsx", "sh", "swift", "md", "html", "css", "php"]
     let assetDirs: Set<String> = ["public", "assets", "static", "src", "img", "images", "photos", "pictures", "gallery", "icons", "fonts"]
     let inputDirs: Set<String> = ["public", "capture", "cap", "assets", "static", "raw", "src", "source", "sources", "input", "inputs", "img", "images", "photos", "pictures", "gallery"]
     let recent = Date().addingTimeInterval(-7200)
@@ -1176,7 +1197,7 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
     var childKB: [String: Int] = [:]                 // size of each immediate sub-folder, to spot finished sub-projects
     var items: [PurgeItem] = []
     func add(_ path: String, _ kb: Int, _ isDir: Bool, _ kind: PurgeKind, _ why: String) {
-        items.append(PurgeItem(path: path, kb: kb, isDir: isDir, kind: kind, project: proj, why: why, on: kind.quick))
+        items.append(PurgeItem(path: path, kb: kb, isDir: isDir, kind: kind, project: proj, why: why, on: kind != .rawVideo && kind != .rawAudio && kind != .finished))
     }
     while let u = en.nextObject() as? URL {
         let name = u.lastPathComponent, lname = name.lowercased()
@@ -1203,7 +1224,7 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
                     let ns = n as NSString
                     return imgExt.contains(ns.pathExtension.lowercased()) && ns.deletingPathExtension.last?.isNumber == true
                 }.count
-                if Double(numbered) >= Double(names.count) * 0.9 {
+                if Double(numbered) >= Double(names.count) * 0.9 && !names.contains(where: { codeExt.contains(($0 as NSString).pathExtension.lowercased()) }) {
                     en.skipDescendants()
                     let kb = runDUDirs(u.path).first { $0.0 == u.path }?.1 ?? 0
                     let superseded = ["old", "bad", "backup", "copy", "test", "tmp", "temp", "draft"].contains { lname.contains($0) }
@@ -1230,7 +1251,7 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
     }
     var bySize: [Int: [F]] = [:]
     for f in cand { bySize[f.bytes, default: []].append(f) }
-    for (_, g) in bySize where g.count > 1 {
+    for (_, g) in bySize where g.count > 1 && want.contains(.duplicates) {
         var byHash: [String: [F]] = [:]
         for f in g { if let h = (f.bytes > 200_000_000 ? sampleHash(f.path, f.bytes) : sha256File(f.path)) { byHash[h, default: []].append(f) } }
         for (_, same) in byHash where same.count > 1 {
@@ -1243,6 +1264,21 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
         }
     }
 
+    // earlier versions of an audio file in the same folder (voice-v1, voice-v2): keep the final or newest
+    var audioOld: [String: String] = [:]
+    var audioFam: [String: [F]] = [:]
+    for f in files where audExt.contains(f.ext) && !f.parts.contains("batch") {
+        audioFam[(f.path as NSString).deletingLastPathComponent + "|" + stemOf(f.name) + "|" + f.ext, default: []].append(f)
+    }
+    for (_, g) in audioFam where g.count > 1 {
+        func ver(_ n: String) -> Int {
+            let s = (n as NSString).deletingPathExtension
+            guard let r = s.range(of: "v(\\d+)$", options: .regularExpression) else { return -1 }
+            return Int(s[r].dropFirst()) ?? -1
+        }
+        let best = g.first { hasWord(($0.name as NSString).deletingPathExtension, ["final"]) } ?? g.max { (ver($0.name), $0.mod) < (ver($1.name), $1.mod) }!
+        for f in g where f.path != best.path { audioOld[f.path] = "older version, keeping \(best.name)" }
+    }
     // 2. everything else, in order of trust
     for f in files {
         if protected.contains(f.path) || f.mod > recent { continue }
@@ -1270,7 +1306,9 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
             continue
         }
         if isAud && f.kb >= 500 {
-            if unitHasFinal(f.path) || testy { add(f.path, f.kb, false, .rawAudio, testy ? "test / draft audio" : "used in the mix; the final is kept"); continue }
+            if testy && !nameKeep { add(f.path, f.kb, false, .oldAudio, "test / draft audio"); continue }
+            if let why = audioOld[f.path] { add(f.path, f.kb, false, .oldAudio, why); continue }
+            if unitHasFinal(f.path) { add(f.path, f.kb, false, .rawAudio, "used in the mix; the final is kept"); continue }
         }
         if isImg {
             if f.parts.contains(where: { assetDirs.contains($0) || $0.hasSuffix("-site") }) { continue }       // app and site assets are never touched
@@ -1293,7 +1331,7 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
         }
     }
     // finished sub-projects: a whole folder with final videos, nothing running on it, no chat working on it, idle for a while
-    for (name, kb0) in childKB where kb0 >= 50_000 && !name.hasPrefix(".") {
+    for (name, kb0) in childKB where want.contains(.finished) && kb0 >= 50_000 && !name.hasPrefix(".") {
         let p = proj + "/" + name
         let created = (try? fm.attributesOfItem(atPath: p))?[.creationDate] as? Date
         guard claudeMade(p, created) else { continue }
@@ -1307,14 +1345,16 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
     for u in units where u != proj && (live.contains(u + "/") || live.contains(u + " ") || live.contains(u + "\n")) { busy.append(u) }
     if units == [proj] && (live.contains(proj + "/") || live.contains(proj + " ")) { busy.append(proj) }
     if !busy.isEmpty { items.removeAll { it in busy.contains { it.path.hasPrefix($0 + "/") || it.path == $0 } } }
+    items.removeAll { !want.contains($0.kind) }
     items.sort { $0.kb > $1.kb }
     return PurgeScan(items: items, keeps: keeps.sorted { $0.kb > $1.kb }, units: finalUnits, busy: busy)
 }
 
 /// Everything the Purge window needs: what was found, what is selected, and doing the work.
 final class PurgeModel: ObservableObject {
-    enum Phase { case scanning, review, purging, done }
-    @Published var phase: Phase = .scanning
+    enum Phase { case setup, scanning, review, purging, done }
+    @Published var phase: Phase = .setup
+    @Published var want: Set<PurgeKind> = PurgeModel.savedTypes()
     @Published var status = "Looking through your folders…"
     @Published var items: [PurgeItem] = []
     @Published var keeps: [PurgeKeep] = []
@@ -1338,9 +1378,18 @@ final class PurgeModel: ObservableObject {
         self.projects = projects; self.title = title; self.allowedRoot = allowedRoot
     }
 
+    /// The types ticked last time. Whole projects are never remembered: they have to be chosen each time.
+    static func savedTypes() -> Set<PurgeKind> {
+        guard let a = UserDefaults.standard.stringArray(forKey: "purgeTypes") else { return Set(PurgeKind.allCases.filter { $0.onByDefault }) }
+        return Set(a.compactMap { PurgeKind(rawValue: $0) }.filter { $0 != .finished })
+    }
+    func saveTypes() { UserDefaults.standard.set(want.filter { $0 != .finished }.map { $0.rawValue }.sorted(), forKey: "purgeTypes") }
+
     func scan() {
         phase = .scanning
         let active = activeCLIsNow()
+        let want = self.want
+        preset = 0; expanded = []
         q.async { [weak self] in
             guard let self = self else { return }
             let live = liveProcessText()
@@ -1350,10 +1399,10 @@ final class PurgeModel: ObservableObject {
             var all = PurgeScan()
             for (i, p) in self.projects.enumerated() {
                 DispatchQueue.main.async { self.status = "Looking through \((p as NSString).lastPathComponent) (\(i + 1) of \(self.projects.count))…" }
-                let r = scanPurge(p, live: live, index: idx, root: self.allowedRoot, active: active)
+                let r = scanPurge(p, live: live, index: idx, root: self.allowedRoot, active: active, want: want)
                 all.items += r.items; all.keeps += r.keeps; all.units += r.units; all.busy += r.busy
             }
-            if self.title.hasPrefix("All Claude") {
+            if self.title.hasPrefix("All Claude") && want.contains(.olderVideos) {
                 DispatchQueue.main.async { self.status = "Checking Desktop and Downloads for older cuts…" }
                 let r = scanDelivered(live: live)
                 all.items += r.items; all.keeps += r.keeps
@@ -1395,7 +1444,7 @@ final class PurgeModel: ObservableObject {
     func applyPreset(_ p: Int) {
         preset = p
         if p == 2 { return }
-        for i in items.indices { items[i].on = p == 1 ? true : items[i].kind.quick }
+        for i in items.indices { items[i].on = items[i].kind == .finished ? false : p == 1 ? true : items[i].kind.quick }   // whole projects are only ever ticked by hand
     }
 
     // MARK: doing it
@@ -2888,7 +2937,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.6.1"
+let appVersion = "0.6.2"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -3377,6 +3426,7 @@ struct PurgeView: View {
             header
             Hairline()
             switch m.phase {
+            case .setup: setup
             case .scanning: centered { VStack(spacing: 12) { ProgressView().controlSize(.large); Text(m.status).font(.ui(12)).foregroundStyle(Color.secondary) } }
             case .review: review
             case .purging: purging
@@ -3403,6 +3453,67 @@ struct PurgeView: View {
         .padding(.horizontal, 22).padding(.top, 34).padding(.bottom, 16)
     }
 
+    // MARK: choose the types, before anything is searched
+    var setup: some View {
+        VStack(spacing: 0) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("What should Purge look for?").font(.ui(15, .semibold))
+                        Text("Only the types you tick are searched. Scripts, code and documents are never listed, unless you turn on whole projects.")
+                            .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
+                    }.padding(.horizontal, 4)
+                    ForEach(purgeGroups, id: \.title) { g in
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(spacing: 6) {
+                                Text(g.title).font(.ui(12, .semibold))
+                                if !g.note.isEmpty { Text(g.note).font(.ui(11)).foregroundStyle(Color.secondary) }
+                            }
+                            ForEach(g.kinds) { typeRow($0) }
+                        }
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading).surface()
+                    }
+                }.padding(.horizontal, 22).padding(.vertical, 16)
+            }
+            Hairline()
+            HStack(spacing: 10) {
+                Button("Cancel") { close() }.buttonStyle(.plain).font(.ui(12, .medium)).foregroundStyle(Color.secondary).padding(.horizontal, 8)
+                Spacer()
+                Button { m.saveTypes(); m.scan() } label: {
+                    Text(m.want.isEmpty ? "Tick at least one type" : "Search \(m.want.count) type\(m.want.count == 1 ? "" : "s")")
+                        .font(.ui(12.5, .semibold)).foregroundStyle(Color.white).lineLimit(1).fixedSize()
+                        .padding(.horizontal, 18).padding(.vertical, 9).contentShape(Capsule())
+                }
+                .buttonStyle(.plain).glassShape(Capsule(), interactive: true, tint: m.want.isEmpty ? Color.gray : Tone.info)
+                .disabled(m.want.isEmpty)
+            }
+            .padding(.horizontal, 22).padding(.vertical, 14)
+        }
+    }
+
+    func typeRow(_ k: PurgeKind) -> some View {
+        let on = m.want.contains(k)
+        return Button { if on { m.want.remove(k) } else { m.want.insert(k) } } label: {
+            HStack(spacing: 10) {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.ui(18)).foregroundStyle(on ? Color.accentColor : Color.secondary).frame(width: 24)
+                Image(systemName: k.symbol).font(.ui(12, .medium)).foregroundStyle(k.careful ? Tone.runText : Tone.infoText).frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(k.title).font(.ui(12.5, .medium))
+                        if let w = k.warning { warningTag(w) }
+                    }
+                    Text(k.blurb).font(.ui(10.5)).foregroundStyle(Color.secondary).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    func warningTag(_ t: String) -> some View {
+        Text(t).font(.ui(9.5, .semibold)).foregroundStyle(Tone.runText).padding(.horizontal, 6).padding(.vertical, 1).background(Capsule().fill(Tone.run.opacity(0.15)))
+    }
+
     // MARK: review
     var review: some View {
         VStack(spacing: 0) {
@@ -3410,8 +3521,11 @@ struct PurgeView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     summary
                     if !m.busy.isEmpty { busyNote }
+                    Button { m.phase = .setup } label: {
+                        Label("Change file types", systemImage: "line.3.horizontal.decrease.circle").font(.ui(12, .medium)).foregroundStyle(Tone.infoText).contentShape(Rectangle())
+                    }.buttonStyle(.plain).padding(.horizontal, 4)
                     ForEach(PurgeKind.allCases.filter { !m.items($0).isEmpty }) { kindCard($0) }
-                    let none = PurgeKind.allCases.filter { m.items($0).isEmpty }
+                    let none = PurgeKind.allCases.filter { m.want.contains($0) && m.items($0).isEmpty }
                     if !none.isEmpty {
                         Text("Nothing found for: " + none.map { $0.title }.joined(separator: ", ")).font(.ui(11)).foregroundStyle(Color.secondary)
                             .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
@@ -3438,8 +3552,8 @@ struct PurgeView: View {
                     .frame(width: 230)
             }
             Bar(color: Tone.info, value: m.totalKB > 0 ? max(0.02, Double(m.selectedKB) / Double(m.totalKB)) : 0.02, height: 4)
-            Text(m.preset == 0 ? "Quick removes leftovers that rebuild or are superseded. Raw footage and audio stay."
-                 : m.preset == 1 ? "Deep also removes raw video and raw audio. Those can't be re-created."
+            Text(m.preset == 0 ? "Quick ticks leftovers that rebuild or are superseded. Raw files and whole projects stay."
+                 : m.preset == 1 ? "Deep ticks everything listed, including raw files. Whole projects are only ticked by hand."
                  : "Pick exactly what you want below.")
                 .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -3471,7 +3585,7 @@ struct PurgeView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(k.title).font(.ui(13, .semibold))
-                        if k.careful { Text("can't be re-created").font(.ui(9.5, .semibold)).foregroundStyle(Tone.runText).padding(.horizontal, 6).padding(.vertical, 1).background(Capsule().fill(Tone.run.opacity(0.15))) }
+                        if let w = k.warning { warningTag(w) }
                     }
                     Text(k.blurb).font(.ui(11)).foregroundStyle(Color.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
@@ -3514,7 +3628,7 @@ struct PurgeView: View {
                 Image(systemName: "lock.shield.fill").font(.ui(15)).foregroundStyle(Tone.doneText)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Always kept").font(.ui(13, .semibold))
-                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus all your code, documents and app or site assets. Only files Claude created or worked on (read from \(m.chatsRead) chats) are ever listed, so your own footage is never offered. Anything changed in the last 2 hours is skipped.")
+                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus app and site assets. Code and documents stay unless you tick a whole project. Only files Claude created or worked on (read from \(m.chatsRead) chats) are ever listed, so your own footage is never offered. Anything changed in the last 2 hours is skipped.")
                         .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
@@ -3546,6 +3660,11 @@ struct PurgeView: View {
                         Text("Copies each final video and cover to Desktop › Code Beacon Finals, then checks the copy.").font(.ui(10.5)).foregroundStyle(Color.secondary)
                     }
                 }.toggleStyle(.switch).controlSize(.small)
+            }
+            let whole = m.selected.filter { $0.kind == .finished }.count
+            if whole > 0 {
+                Badge(symbol: "exclamationmark.triangle.fill", text: "\(whole) whole project folder\(whole == 1 ? "" : "s") ticked: every file inside, scripts included, goes to the Trash.", color: Tone.needText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             Text("Everything goes to the Trash, so you can put it back.").font(.ui(11)).foregroundStyle(Color.secondary).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 10) {
@@ -3614,7 +3733,6 @@ final class PurgeWindowController {
         window = w
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
-        m.scan()
     }
 }
 

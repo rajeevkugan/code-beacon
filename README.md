@@ -25,29 +25,36 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 **Storage tab**
 - Shows how much disk your project folders use, by chat or by folder.
 - Tap a folder to see what's inside; magnifier = show in Finder, trash = move to Trash (you confirm first).
-- ✨ **Purge leftovers…** (on the Storage summary, or inside any project) opens a pop-up where you choose which kinds
-  of files to remove. It finds ten kinds, shows how much each would free, and lets you open any kind to untick single
-  files:
-  - **Test videos**: drafts, previews and samples.
-  - **Older versions**: earlier cuts (v1, v2, voice-only) once a newer or final render exists.
-  - **Intermediate renders**: renders left by build tools such as Remotion.
-  - **Test images**: check frames, previews, contact sheets and study screenshots.
-  - **Frame dumps**: folders of numbered stills that can be pulled from the video again.
-  - **Finished projects**: whole sub-project folders that are done (finished videos, nothing running, no chat working on
-    them, untouched for 15+ minutes). Their final render and cover are copied to Desktop › Code Beacon Finals first.
-  - **Delivered versions on Desktop / Downloads**: if Claude saved Day29-v1 … v8 there, the final (or highest version) is kept
-    and the earlier cuts are listed. Only files named in a Claude chat are considered.
-  - **Duplicate files**: identical copies (compared by content); the one in your delivery folder is kept.
-  - **Caches & build folders**: `node_modules`, build output, Python environments.
-  - **Raw video and raw audio**: downloads, source footage, voice takes and music used in the mix. They can't be
-    re-created, so they are off by default.
-  - Pick **Quick** (safe leftovers only), **Deep** (everything) or **Custom**. Optionally back the finals up to the
-    Desktop first. Everything goes to the Trash, so it is undoable.
+- ✨ **Purge leftovers…** (on the Storage summary, or inside any project) opens a pop-up that first asks **what to look
+  for**. Only the types you tick are searched, and your choice is remembered. It then shows how much each type would
+  free and lets you open any of them to untick single files.
+  - On by default, old and test media:
+    - **Test videos**: drafts, previews and samples.
+    - **Older versions**: earlier cuts (v1, v2, voice-only) once a newer or final render exists. This includes
+      **delivered versions on Desktop / Downloads**: if Claude saved Day29-v1 … v8 there, the final (or highest version)
+      is kept and the earlier cuts are listed. Only files named in a Claude chat are considered.
+    - **Intermediate renders**: renders left by build tools such as Remotion.
+    - **Test & old audio**: test takes and earlier versions of voice or music files.
+    - **Test images**: check frames, previews, contact sheets and study screenshots.
+    - **Frame dumps**: folders of numbered stills that can be pulled from the video again.
+    - **Duplicate files**: identical copies (compared by content); the one in your delivery folder is kept.
+  - Off unless you turn them on, because you may need them again:
+    - **Raw video and raw audio**: downloads, source footage, voice takes and music used in the mix. They can't be
+      re-created, so they start unticked in the results too.
+    - **Caches & build folders**: `node_modules`, build output, temp folders, Python environments.
+    - **Finished projects**: whole sub-project folders that are done (finished videos, nothing running, no chat working
+      on them, untouched for 15+ minutes), **scripts and code included**. They are only ever ticked by hand, a red
+      warning shows when one is, and this choice is not remembered. Their final render and cover are copied to
+      Desktop › Code Beacon Finals first.
+  - **Change file types** in the results takes you back to the first screen.
+  - Pick **Quick** (safe leftovers only), **Deep** (everything listed except whole projects) or **Custom**. Optionally
+    back the finals up to the Desktop first. Everything goes to the Trash, so it is undoable.
   - **Only Claude's own files.** Purge reads your Claude chats to see which folders and files Claude created or
     worked on, and only ever lists those. Your own footage and files are never offered, even if they sit in a project
     folder.
-  - **Always kept:** final renders and covers, code, documents, app and site assets, anything changed in the last
-    2 hours, and any folder where a render or process is running right now.
+  - **Always kept:** final renders and covers, app and site assets, anything changed in the last 2 hours, and any
+    folder where a render or process is running right now. Code and documents are never listed unless you turn on
+    whole projects or caches.
 - **Keeps your finals.** Before a project folder is trashed, Code Beacon looks for its final render and cover (the files
   in a `batch` delivery folder, anything named "final", or the newest render in `out`). It offers to copy them to
   Desktop › Code Beacon Finals › <readable name, e.g. gta6-purple-mclaren> first, checks every copy, then moves everything else to the Trash.

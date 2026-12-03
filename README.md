@@ -95,7 +95,7 @@ defaults write CodeBeacon checkForUpdates -bool false
 
 Needs macOS 13 or newer and the Claude desktop app. Works on Apple silicon and Intel. On macOS 26 and newer the panel uses Apple's Liquid Glass; on older versions it uses the standard translucent material.
 
-**Option A, the zip (no build tools needed).** Download `CodeBeacon-v0.1.zip` from the [Releases](../../releases) page, then:
+**Option A, the zip (no build tools needed).** Download the `CodeBeacon-v….zip` file from the [latest release](../../releases/latest), then:
 
 1. Unzip the folder anywhere (Downloads is fine).
 2. Open **Terminal**, type `cd ` (with a space), drag the unzipped `CodeBeacon` folder into the Terminal window, press Enter.

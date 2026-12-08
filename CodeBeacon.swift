@@ -3515,7 +3515,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.6.2"
+let appVersion = "0.7"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -4289,6 +4289,89 @@ struct PurgeView: View {
     }
 }
 
+// MARK: - What's new (shown once after an update)
+
+/// Newest first. Add an entry here with every release; keep it the same as the README's "What's new".
+let releaseNotes: [(version: String, items: [(symbol: String, title: String, text: String)])] = [
+    ("0.7", [
+        ("arrow.down.right.and.arrow.up.left", "Compact without losing the thread", "A button on each chat saves a handoff file, has Claude complete it, then compacts. You press Enter."),
+        ("gauge.with.dots.needle.67percent", "Auto-compact at 600k or 1M", "Choose it from the gear menu."),
+        ("film.stack", "Clear media, keep the project", "Finished projects lose their videos, audio and images. Scripts, code and documents stay."),
+        ("checkmark.shield", "Clear safe files only", "Just the files it can justify, each with its reason."),
+        ("internaldrive", "Storage finds more of your work", "Folders a chat wrote into now show up, wherever the chat was started."),
+        ("wrench.and.screwdriver", "Fixed", "Chats no longer look like they're running after a compact."),
+    ]),
+    ("0.6.2", [
+        ("checklist", "Purge asks first", "Pick the file types to look for. Raw files, caches and finished projects are off unless you turn them on."),
+        ("waveform", "Test & old audio", "A new type for test takes and earlier versions."),
+    ]),
+]
+
+struct WhatsNewView: View {
+    var close: () -> Void
+    var body: some View {
+        let note = releaseNotes.first { $0.version == appVersion } ?? releaseNotes[0]
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                if let data = Data(base64Encoded: beaconIconPNG), let icon = NSImage(data: data) {
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 56, height: 56)
+                }
+                Text("What's new in Code Beacon \(note.version)").font(.ui(18, .semibold))
+            }.padding(.top, 34).padding(.bottom, 18)
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(note.items, id: \.title) { it in
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: it.symbol).font(.ui(15, .medium)).foregroundStyle(Tone.infoText).frame(width: 26, height: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(it.title).font(.ui(13, .semibold))
+                                Text(it.text).font(.ui(12)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }.padding(.horizontal, 28).padding(.bottom, 16)
+            }
+            Hairline()
+            HStack {
+                Button("All release notes") { if let u = URL(string: "https://github.com/rajeevkugan/code-beacon/releases") { NSWorkspace.shared.open(u) } }
+                    .buttonStyle(.plain).font(.ui(12, .medium)).foregroundStyle(Tone.infoText)
+                Spacer()
+                Button { close() } label: {
+                    Text("Got it").font(.ui(12.5, .semibold)).foregroundStyle(Color.white).padding(.horizontal, 24).padding(.vertical, 8).contentShape(Capsule())
+                }.buttonStyle(.plain).background(Capsule().fill(Color.accentColor))
+            }.padding(.horizontal, 24).padding(.vertical, 14)
+        }
+        .frame(width: 420, height: 560)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+final class WhatsNewController {
+    static let shared = WhatsNewController()
+    var window: NSWindow?
+    /// Once per version, and only if there are notes for it.
+    func showIfUpdated() {
+        let d = UserDefaults.standard
+        if d.string(forKey: "seenVersion") == appVersion { return }
+        d.set(appVersion, forKey: "seenVersion")
+        if releaseNotes.contains(where: { $0.version == appVersion }) { show() }
+    }
+    func show() {
+        window?.close()
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 560), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.isReleasedWhenClosed = false
+        w.contentView = NSHostingView(rootView: WhatsNewView(close: { [weak self] in self?.window?.close() }))
+        w.center()
+        w.level = .floating
+        window = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+    }
+}
+
 final class PurgeWindowController {
     var window: NSWindow?
     func show(projects: [String], title: String, allowedRoot: String, onFinished: @escaping () -> Void) {
@@ -4666,6 +4749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(delayItem)
         menu.addItem(.separator())
         let about = menu.addItem(withTitle: "Code Beacon \(appVersion)", action: nil, keyEquivalent: ""); about.isEnabled = false
+        menu.addItem(blockItem("What's New…") { WhatsNewController.shared.show() })
         menu.addItem(withTitle: "Check for Updates…", action: #selector(checkUpdates), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Code Beacon", action: #selector(quit), keyEquivalent: "q").target = self
@@ -4842,6 +4926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if prefs.dock == 0 { place() }
         layout()
         if !prefs.isPop { panel.orderFrontRegardless() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { WhatsNewController.shared.showIfUpdated() }
         #if TESTMODES
         let seq = [2, -2, 4, 3, 1, -1, 0]
         for (i, m) in seq.enumerated() {

@@ -7,23 +7,23 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 
 ## What's new
 
-### Coming next (in the source, not in a release yet)
-Build from source to try these now. The zip download and **Update now** still give you 0.6.2.
+### 0.7 · December 8, 2026
 - **Compact** button on each chat: saves a handoff file, has Claude complete it, then compacts. You press Enter.
 - **Auto-compact at** 600k, 1M or Claude's automatic setting, from the gear menu.
 - **Clear media from finished projects** keeps your scripts, code and documents. New **Clear safe files only** option,
   and a separate tick box (with a second confirmation) to remove the project files too.
 - The Storage tab also lists folders a chat wrote into from somewhere else.
+- A **What's new** pop-up after each update, also in the menu as **What's New…**.
 - Fixed: a chat no longer shows as running after it is compacted, or after reading text that mentions a background task.
+
+<details>
+<summary>Earlier versions</summary>
 
 ### 0.6.2 · December 3, 2026
 - Purge asks **what to look for** before it searches. Raw files, caches and finished projects are off unless you turn
   them on. (In 0.6 and 0.6.1, whole projects were ticked by default.)
 - New **Test & old audio** type, and **Change file types** in the results.
 - A folder of numbered images that also holds scripts is no longer treated as a frame dump.
-
-<details>
-<summary>Earlier versions</summary>
 
 ### 0.6.1 · December 2, 2026
 - New app icon, in the Dock and in the panel header.

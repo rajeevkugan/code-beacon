@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CryptoKit
+import AVFoundation
 import ApplicationServices
 
 struct Stats {
@@ -82,6 +83,9 @@ func realPrompt(_ e: [String: Any]) -> String? {
     }
     let clean = stripReminders(text)
     if clean.isEmpty { return nil }
+    // what /compact and other local commands leave behind is not a request: no reply follows, so it would look "Running"
+    if (e["isCompactSummary"] as? Bool) == true || clean.hasPrefix("This session is being continued from a previous conversation")
+        || clean.hasPrefix("<local-command-") || clean.hasPrefix("<command-name>/compact") || clean.hasPrefix("<command-name>/autocompact") { return nil }
     return clean.hasPrefix("<task-notification>") ? "⚙ background task finished" : clean.replacingOccurrences(of: "\n", with: " ")
 }
 
@@ -217,7 +221,8 @@ func analyze(path: String) -> Stats? {
                 let ts = isoMs((e["timestamp"] as? String) ?? "")
                 if let arr = m["content"] as? [[String: Any]] {
                     for b in arr where (b["type"] as? String) == "tool_result" {
-                        for id in ids(rx, textOf(b["content"])) { pendingBg[id] = ts }
+                        // only the launch message itself: a file or log that merely quotes these words is not a task
+                        for id in ids(rx, String(textOf(b["content"]).trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))) where textOf(b["content"]).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Command running in background") { pendingBg[id] = ts }
                     }
                 }
                 let t = textOf(m["content"])
@@ -251,6 +256,230 @@ func analyze(path: String) -> Stats? {
         return st
     }
     return nil
+}
+
+// MARK: - Compact with a handoff
+
+let handoffMarker = "<!-- NOT YET COMPLETED BY CLAUDE -->"
+
+/// Hides anything that looks like a secret before it is written to the handoff file.
+func redactSecrets(_ s: String) -> String {
+    var t = s
+    let rules: [(String, String)] = [
+        ("(?i)(authorization:\\s*(bearer|basic)\\s+)[^\\s\"']+", "$1[hidden]"),
+        ("(?i)\\b([A-Z0-9_]*(password|passwd|secret|token|api[_-]?key|private[_-]?key)[A-Z0-9_]*\\s*[=:]\\s*)(\"[^\"]*\"|'[^']*'|[^\\s;&]+)", "$1[hidden]"),
+        ("\\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{20,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})", "[hidden]"),
+        ("(://[^/\\s:@]+:)[^/\\s@]+@", "$1[hidden]@")]
+    for (p, r) in rules { t = t.replacingOccurrences(of: p, with: r, options: .regularExpression) }
+    return t
+}
+
+/// The log Code Beacon can write on its own, read from the transcript. Claude completes the top sections.
+func buildHandoff(_ c: Chat) -> String {
+    guard let path = findTranscript(c.cli), let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return "" }
+    var turns: [(prompt: String, reply: String)] = []
+    var files: [String] = [], cmds: [String] = []
+    let a = Data("\"type\":\"assistant\"".utf8), u = Data("\"type\":\"user\"".utf8)
+    for l in data.split(separator: 10, omittingEmptySubsequences: true) {
+        if l.count > 3_000_000 { continue }
+        let head = l.prefix(30000)
+        if head.range(of: a) == nil && head.range(of: u) == nil { continue }
+        guard let e = try? JSONSerialization.jsonObject(with: Data(l)) as? [String: Any], (e["isSidechain"] as? Bool) != true else { continue }
+        let type = e["type"] as? String
+        if type == "user", let p = realPrompt(e) {
+            if p.hasPrefix("⚙") || p.hasPrefix("This session is being continued") { continue }
+            turns.append((p, ""))
+        } else if type == "assistant", let m = e["message"] as? [String: Any], let arr = m["content"] as? [[String: Any]] {
+            for b in arr {
+                if (b["type"] as? String) == "text", let t = b["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !turns.isEmpty {
+                    turns[turns.count - 1].reply = t
+                } else if (b["type"] as? String) == "tool_use", let name = b["name"] as? String, let inp = b["input"] as? [String: Any] {
+                    if ["Edit", "Write", "NotebookEdit", "MultiEdit"].contains(name), let fp = (inp["file_path"] as? String) ?? (inp["notebook_path"] as? String) {
+                        files.removeAll { $0 == fp }; files.append(fp)
+                    } else if name == "Bash", let cmd = inp["command"] as? String {
+                        let one = clip(redactSecrets(String(cmd.prefix(1200))), 220)
+                        cmds.removeAll { $0 == one }; cmds.append(one)
+                    }
+                }
+            }
+        }
+    }
+    guard !turns.isEmpty else { return "" }
+    let home = NSHomeDirectory()
+    func short(_ p: String) -> String { p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p }
+    func said(_ s: String, _ n: Int) -> String { clip(redactSecrets(String(s.prefix(n * 2))), n) }
+    let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd HH:mm"
+    var o = "# Handoff: \(c.title)\n\(handoffMarker)\n\nSaved by Code Beacon on \(df.string(from: Date())) · folder: \(short(c.cwdFull.isEmpty ? c.cwd : c.cwdFull)) · \(turns.count) requests\n\n"
+    o += "## Goal\n\n## Decisions and why\n\n## Rules and preferences I was given\n\n## Done and verified\n\n## Open items and next step\n\n## Gotchas (what failed, what to avoid)\n\n"
+    o += "---\n# Automatic log (read from the transcript)\n\n## Every request, in order\n"
+    for (i, t) in turns.enumerated() { o += "\(i + 1). \(said(t.prompt, turns.count > 80 && i < turns.count - 30 ? 180 : 600))\n" }
+    o += "\n## Latest results (newest last)\n"
+    for i in max(0, turns.count - 6)..<turns.count where !turns[i].reply.isEmpty { o += "\n### After request \(i + 1)\n\(redactSecrets(String(turns[i].reply.prefix(1800))))\n" }
+    if !files.isEmpty { o += "\n## Files created or edited (most recent last)\n"; for f in files.suffix(60) { o += "- \(short(f))\n" } }
+    if !cmds.isEmpty { o += "\n## Recent commands\n"; for x in cmds.suffix(30) { o += "- `\(x.replacingOccurrences(of: "`", with: "'"))`\n" } }
+    if let st = c.stats {
+        if !st.planItems.isEmpty { o += "\n## Last task list (\(st.planDone) of \(st.planTotal) done)\n"; for p in st.planItems { o += "- \(p)\n" } }
+        if !st.ask.isEmpty { o += "\n## Question waiting on the user\n\(st.ask)\n" }
+    }
+    return o
+}
+
+/// Writes the handoff into the chat's folder (ignored by git), or into Code Beacon's own folder if that isn't possible.
+func saveHandoff(_ c: Chat, _ text: String) -> String? {
+    let fm = FileManager.default
+    let slug = String(String(c.title.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }).prefix(40))
+    let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd-HHmm"
+    var isDir: ObjCBool = false
+    var places = [NSHomeDirectory() + "/Library/Application Support/CodeBeacon/handoffs"]
+    if !c.cwdFull.isEmpty && c.cwdFull != NSHomeDirectory() && fm.fileExists(atPath: c.cwdFull, isDirectory: &isDir) && isDir.boolValue {
+        places.insert(c.cwdFull + "/claude-handoffs", at: 0)
+    }
+    for dir in places {
+        do {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: dir + "/.gitignore") { try "*\n".write(toFile: dir + "/.gitignore", atomically: true, encoding: .utf8) }
+            let p = "\(dir)/\(df.string(from: Date()))-\(slug).md"
+            try text.write(toFile: p, atomically: true, encoding: .utf8)
+            return p
+        } catch { continue }
+    }
+    return nil
+}
+
+func completePrompt(_ path: String) -> String {
+    "Before this chat is compacted, complete the handoff file at \(path). Fill in every empty section at the top from what you know in this conversation: goal, decisions and why, rules and preferences I gave you, what is done and verified, open items with the exact next step, and gotchas. Include exact paths, commands, IDs and numbers that would be expensive to rediscover. Never write passwords, keys or tokens into it. Check the automatic log below those sections and correct anything wrong. When it is complete, delete the line \(handoffMarker) and reply with just: Handoff ready."
+}
+
+func compactPrompt(_ path: String) -> String {
+    "/compact Keep every decision, rule, open item, file path and command. The full handoff is saved at \(path) : read it before doing anything else."
+}
+
+/// Runs the two steps of a chat's Compact button and remembers which step each chat is on.
+final class Compactor: ObservableObject {
+    static let shared = Compactor()
+    @Published var pending: [String: String] = (UserDefaults.standard.dictionary(forKey: "handoffs") as? [String: String]) ?? [:] {
+        didSet { UserDefaults.standard.set(pending, forKey: "handoffs") }
+    }
+    @Published var ready: Set<String> = []
+    var say: (String) -> Void = { _ in }
+    private var askedAccess = false
+    private init() {
+        refresh()
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+    /// A handoff is ready once Claude has removed the marker line.
+    func refresh() {
+        var r = Set<String>(), gone: [String] = []
+        for (cli, p) in pending {
+            guard let t = try? String(contentsOfFile: p, encoding: .utf8) else { gone.append(cli); continue }
+            if !t.contains(handoffMarker) { r.insert(cli) }
+        }
+        for g in gone { pending[g] = nil }
+        if r != ready { ready = r }
+    }
+
+    func press(_ c: Chat) {
+        refresh()
+        if ready.contains(c.cli), let p = pending[c.cli] {
+            deliver(compactPrompt(p), to: c, what: "The /compact command") { [weak self] in self?.pending[c.cli] = nil; self?.ready.remove(c.cli) }
+            return
+        }
+        say("Saving a handoff for “\(c.title)”…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // asked again before Claude finished: reuse the same file
+            var path = (UserDefaults.standard.dictionary(forKey: "handoffs") as? [String: String])?[c.cli]
+            if path == nil || !FileManager.default.fileExists(atPath: path!) {
+                let t = buildHandoff(c)
+                path = t.isEmpty ? nil : saveHandoff(c, t)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let p = path else { self.say("Couldn't save a handoff for that chat."); return }
+                self.pending[c.cli] = p
+                self.deliver(completePrompt(p), to: c, what: "The handoff prompt") {}
+            }
+        }
+    }
+
+    /// Opens the chat and pastes the text into it. Enter is never pressed: that is always the user's.
+    func deliver(_ text: String, to c: Chat, what: String, done: @escaping () -> Void) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        if let u = URL(string: "claude://claude.ai/epitaxy/\(c.id.split(separator: "|")[0])") { NSWorkspace.shared.open(u) }
+        guard AXIsProcessTrusted() else {
+            if !askedAccess { askedAccess = true; _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
+            say("✅ \(what) is copied. Click the chat's message box, press ⌘V, then Enter. (Allow Accessibility and Code Beacon pastes it for you.)")
+            done(); return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.anthropic.claudefordesktop" else {
+                self?.say("\(what) is copied, but Claude didn't come to the front. Open the chat, press ⌘V, then Enter.")
+                return
+            }
+            let src = CGEventSource(stateID: .combinedSessionState)
+            for down in [true, false] {
+                let e = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: down)    // V
+                e?.flags = .maskCommand
+                e?.postToPid(app.processIdentifier)
+            }
+            self?.say("✅ \(what) is pasted into “\(c.title)”. Check it, then press Enter. If the box is empty, click it and press ⌘V.")
+            done()
+        }
+    }
+}
+
+// MARK: - Auto-compact window (Claude Code's own setting, in ~/.claude/settings.json)
+
+let claudeSettingsPath = NSHomeDirectory() + "/.claude/settings.json"
+
+/// The window in use, in tokens: nil when unset, "auto", or different from model to model.
+func compactWindow(_ file: String = claudeSettingsPath) -> Int? {
+    guard let data = FileManager.default.contents(atPath: file), let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    var seen = Set<Int>()
+    if let v = j["autoCompactWindow"] as? Int { seen.insert(v) }
+    for (_, m) in (j["modelSettings"] as? [String: Any]) ?? [:] { if let v = (m as? [String: Any])?["autoCompactWindow"] { seen.insert((v as? Int) ?? 0) } }
+    return seen.count == 1 && seen.first! > 0 ? seen.first : nil
+}
+
+/// Sets the window for every model (nil = Claude's own "auto"). Keeps a copy of the old file. Returns an error text, or nil.
+func setCompactWindow(_ tokens: Int?, _ file: String = claudeSettingsPath) -> String? {
+    let fm = FileManager.default
+    let real = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
+    var j: [String: Any] = [:]
+    let old = fm.contents(atPath: real)
+    if let d = old {
+        guard let parsed = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return "Claude's settings file couldn't be read, so nothing was changed." }
+        j = parsed
+    }
+    let value: Any = tokens.map { $0 as Any } ?? "auto"
+    var models = (j["modelSettings"] as? [String: Any]) ?? [:]
+    for k in models.keys { var m = (models[k] as? [String: Any]) ?? [:]; m["autoCompactWindow"] = value; models[k] = m }
+    if !models.isEmpty { j["modelSettings"] = models }
+    j["autoCompactWindow"] = value
+    do {
+        let out = try JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .withoutEscapingSlashes])
+        try fm.createDirectory(atPath: (real as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let mode = (try? fm.attributesOfItem(atPath: real))?[.posixPermissions]
+        if let d = old { try d.write(to: URL(fileURLWithPath: real + ".codebeacon-backup")) }
+        try out.write(to: URL(fileURLWithPath: real), options: .atomic)
+        if let m = mode { try fm.setAttributes([.posixPermissions: m], ofItemAtPath: real) }
+    } catch { return "Couldn't save Claude's settings (\(error.localizedDescription))." }
+    return nil
+}
+
+func compactWindowMenu() -> NSMenuItem {
+    let now = compactWindow()
+    let item = NSMenuItem(title: "Auto-compact at" + (now.map { ": \(tok($0))" } ?? ""), action: nil, keyEquivalent: "")
+    let sub = NSMenu()
+    for (name, v) in [("600k tokens", 600_000 as Int?), ("1M tokens", 1_000_000), ("Claude's automatic setting", nil)] {
+        sub.addItem(blockItem(name, on: v != nil && v == now) {
+            Compactor.shared.say(setCompactWindow(v) ?? "✅ Auto-compact set to \(name) for every model. New chats use it; a chat already open may need reopening.")
+        })
+    }
+    let note = NSMenuItem(title: "Changes ~/.claude/settings.json (a backup is kept)", action: nil, keyEquivalent: ""); note.isEnabled = false
+    sub.addItem(.separator()); sub.addItem(note)
+    item.submenu = sub
+    return item
 }
 
 // MARK: - Smart context
@@ -460,6 +689,255 @@ func assessFinished(_ path: String, kb: Int, live: String, activeCLIs: [String])
     else if activeCLIs.contains(where: { chatMentions($0, name) }) { why = "in use: a running chat is working on it" }
     else if idle < 900 { why = "touched \(dur(idle)) ago, give it a bit" }
     return Finished(done: why.isEmpty, why: why, videos: videos, videoKB: vkb)
+}
+
+// MARK: - Clear media only (keeps scripts, code and documents)
+
+/// What a "clear finished project" removes: videos, audio, big images and rebuildable folders. Everything else stays.
+struct MediaSweep {
+    var units: [Entry] = []          // files and whole folders that hold nothing but media / cache
+    var rawKept: [Entry] = []        // raw footage and source audio that was left in place
+    var kb: Int { units.reduce(0) { $0 + $1.kb } }
+    var rawKB: Int { rawKept.reduce(0) { $0 + $1.kb } }
+    var count: Int { units.count }
+}
+
+func sweepMedia(_ proj: String, includeRaw: Bool) -> MediaSweep {
+    let fm = FileManager.default
+    let vid: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "mpg", "mpeg", "prores"]
+    let aud: Set<String> = ["wav", "aif", "aiff", "flac", "m4a", "aac", "mp3", "ogg", "caf"]
+    let img: Set<String> = ["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "heic", "exr", "gif"]
+    let junk: Set<String> = ["node_modules", ".next", ".turbo", ".parcel-cache", "__pycache__", ".cache", ".venv", "venv"]
+    let raw: Set<String> = ["download", "downloads", "raw", "source", "sources", "input", "inputs", "footage", "capture", "captures", "dl", "reference", "references", "stems", "voice", "voices", "takes"]
+    let assets: Set<String> = ["public", "assets", "static", "src", "img", "images", "photos", "pictures", "gallery", "icons", "fonts", "docs"]
+    var out = MediaSweep()
+    let keys: [URLResourceKey] = [.isDirectoryKey, .totalFileAllocatedSizeKey]
+    /// (everything inside can go, its size in KB)
+    func visit(_ path: String, _ parts: [String], top: Bool) -> (all: Bool, kb: Int) {
+        let name = (path as NSString).lastPathComponent
+        let v = try? URL(fileURLWithPath: path).resourceValues(forKeys: Set(keys))
+        let kb = ((v?.totalFileAllocatedSize ?? 0) + 1023) / 1024
+        if v?.isDirectory != true {
+            if name == ".DS_Store" { return (true, kb) }
+            let ext = (name as NSString).pathExtension.lowercased()
+            let isMedia = vid.contains(ext) || aud.contains(ext) || (img.contains(ext) && kb >= 100 && !parts.contains { assets.contains($0) })
+            if !isMedia { return (false, kb) }
+            if !includeRaw && parts.contains(where: { raw.contains($0) }) { out.rawKept.append(Entry(path: path, kb: kb, isDir: false)); return (false, kb) }
+            return (true, kb)
+        }
+        if name == ".git" { return (false, 0) }
+        let lname = name.lowercased()
+        if !top && (junk.contains(lname) || lname.hasPrefix(".venv") || fm.fileExists(atPath: path + "/pyvenv.cfg")) {
+            return (true, runDUDirs(path).first { $0.0 == path }?.1 ?? 0)
+        }
+        let kids = ((try? fm.contentsOfDirectory(atPath: path)) ?? []).sorted()
+        var all = !kids.isEmpty, total = 0
+        var mine: [Entry] = []
+        let before = out.units.count
+        for k in kids {
+            let p = path + "/" + k
+            let r = visit(p, top ? [] : parts + [lname], top: false)
+            total += r.kb
+            if r.all {
+                var d: ObjCBool = false; fm.fileExists(atPath: p, isDirectory: &d)
+                if k != ".DS_Store" { mine.append(Entry(path: p, kb: r.kb, isDir: d.boolValue)) }
+            } else { all = false }
+        }
+        if all && !top && !mine.isEmpty && out.units.count == before && !out.rawKept.contains(where: { $0.path.hasPrefix(path + "/") }) { return (true, total) }
+        out.units.append(contentsOf: mine)
+        return (false, total)
+    }
+    _ = visit(proj, [], top: true)
+    out.units.sort { $0.kb > $1.kb }
+    return out
+}
+
+/// Moves a sweep to the Trash. Returns (freed KB, error texts).
+func clearMedia(_ proj: String, includeRaw: Bool) -> (Int, [String]) {
+    var freed = 0, errs: [String] = []
+    for u in sweepMedia(proj, includeRaw: includeRaw).units where u.path.hasPrefix(proj + "/") {
+        do { try FileManager.default.trashItem(at: URL(fileURLWithPath: u.path), resultingItemURL: nil); freed += u.kb }
+        catch { errs.append("\(u.name): \(error.localizedDescription)") }
+    }
+    return (freed, errs)
+}
+
+// MARK: - Safe files (frees space without making a project slow to change)
+
+/// A file that can go with no real cost, and the proof for it.
+struct SafeFile { let path: String; let kb: Int; let why: String }
+
+/// One command's media files: what went in (after -i) and what it wrote (the last media file not used as an input).
+struct MediaStep { var inputs: [String] = []; var output: String? ; var ffmpeg = false }
+
+func mediaSteps(_ text: String) -> [MediaStep] {
+    guard let re = try? NSRegularExpression(pattern: "(?<![\\w-])-i(?![\\w-])|[^\\s\"'`,\\[\\]()=<>|;]+\\.(?:wav|mp3|m4a|aac|flac|aiff?|mp4|mov|mkv)(?![\\w.])", options: [.caseInsensitive]) else { return [] }
+    var out: [MediaStep] = []
+    let joined = text.replacingOccurrences(of: "\\\n", with: " ").replacingOccurrences(of: "&&", with: "\n").replacingOccurrences(of: ";", with: "\n")
+    for line in joined.split(separator: "\n") {
+        let s = String(line.prefix(2000)), ns = s as NSString
+        let hits = re.matches(in: s, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range) }
+        if hits.isEmpty { continue }
+        var step = MediaStep(), next = false
+        step.ffmpeg = s.contains("ffmpeg")
+        for h in hits {
+            if h == "-i" { next = true; continue }
+            let name = (h as NSString).lastPathComponent
+            if next { step.inputs.append(name); next = false; step.output = nil } else { step.output = name }
+        }
+        // "-i $SRC out.wav": an input we can't name still counts as an input
+        let flags = hits.filter { $0 == "-i" }.count
+        let plain = s.components(separatedBy: " -i ").count - 1
+        while step.inputs.count < max(flags, plain) { step.inputs.append("?") }
+        out.append(step)
+    }
+    return out
+}
+
+/// Fast byte search (Foundation's own is slow on transcripts of hundreds of MB).
+func contains(_ hay: Data, _ needle: Data) -> Bool {
+    hay.withUnsafeBytes { h in needle.withUnsafeBytes { n in
+        h.baseAddress != nil && memmem(h.baseAddress!, h.count, n.baseAddress!, n.count) != nil } }
+}
+
+/// The text of a project's own scripts.
+func projectScripts(_ proj: String) -> String {
+    var all = ""
+    if let en = FileManager.default.enumerator(atPath: proj) {
+        while let rel = en.nextObject() as? String {
+            let name = (rel as NSString).lastPathComponent
+            if ["node_modules", ".git", ".venv", "venv"].contains(name) { en.skipDescendants(); continue }
+            guard ["sh", "py", "mjs", "js", "ts", "tsx", "jsx"].contains((name as NSString).pathExtension.lowercased()),
+                  let t = try? String(contentsOfFile: proj + "/" + rel, encoding: .utf8), t.count < 500_000 else { continue }
+            all += t + "\n"
+        }
+    }
+    return all
+}
+
+/// The commands behind a project: its own scripts, plus what Claude ran in chats that mention the folder.
+func projectSteps(_ proj: String) -> [MediaStep] {
+    let fm = FileManager.default
+    var steps = mediaSteps(projectScripts(proj))
+    let base = NSHomeDirectory() + "/.claude/projects"
+    let tail = proj.split(separator: "/").suffix(2).joined(separator: "/")
+    let needle = Data(tail.utf8), bash = Data("\"name\":\"Bash\"".utf8)
+    for d in (try? fm.contentsOfDirectory(atPath: base)) ?? [] {
+        for f in (try? fm.contentsOfDirectory(atPath: base + "/" + d)) ?? [] where f.hasSuffix(".jsonl") {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: base + "/" + d + "/" + f), options: .alwaysMapped), contains(data, needle) else { continue }
+            for l in data.split(separator: 10, omittingEmptySubsequences: true) {
+                if l.count > 400_000 || !contains(l, bash) { continue }
+                guard let e = try? JSONSerialization.jsonObject(with: Data(l)) as? [String: Any], let m = e["message"] as? [String: Any] else { continue }
+                for b in (m["content"] as? [[String: Any]]) ?? [] where (b["name"] as? String) == "Bash" {
+                    if let c = (b["input"] as? [String: Any])?["command"] as? String { steps += mediaSteps(c) }
+                }
+            }
+        }
+    }
+    return steps
+}
+
+/// Files with a copy of the same size in the user's delivery places, found once per run.
+func outsideBySize(excluding proj: String) -> [Int: [String]] {
+    var out: [Int: [String]] = [:]
+    for top in ["Desktop", "Downloads", "Movies"] {
+        let root = NSHomeDirectory() + "/" + top
+        guard let en = FileManager.default.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+        while let u = en.nextObject() as? URL {
+            if en.level > 4 { en.skipDescendants(); continue }
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if v?.isRegularFile == true, let n = v?.fileSize, n >= 1_000_000, !u.path.hasPrefix(proj + "/") { out[n, default: []].append(u.path) }
+        }
+    }
+    return out
+}
+
+func audioFacts(_ path: String) -> (seconds: Double, rate: Double)? {
+    guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return nil }
+    let r = f.fileFormat.sampleRate
+    return r > 0 ? (Double(f.length) / f.processingFormat.sampleRate, r) : nil
+}
+
+/// Only files with a reason that can be shown. When in doubt a file is not listed.
+func safeFiles(_ proj: String) -> [SafeFile] {
+    let fm = FileManager.default
+    let vid: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm"]
+    let aud: Set<String> = ["wav", "aif", "aiff", "flac", "m4a", "aac", "mp3"]
+    let lossless: Set<String> = ["wav", "aif", "aiff", "flac"]
+    // folders a render reads from: nothing in them is ever "safe"
+    let inputs: Set<String> = ["public", "assets", "static", "src", "raw", "source", "sources", "input", "inputs", "footage"]
+    struct F { let path: String; let name: String; let ext: String; let kb: Int; let bytes: Int; let mod: Date; let parts: [String] }
+    var files: [F] = []
+    let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey]
+    guard let en = fm.enumerator(at: URL(fileURLWithPath: proj), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return [] }
+    while let u = en.nextObject() as? URL {
+        let v = try? u.resourceValues(forKeys: Set(keys))
+        if v?.isDirectory == true { if ["node_modules", "venv"].contains(u.lastPathComponent) { en.skipDescendants() }; continue }
+        let ext = u.pathExtension.lowercased()
+        if v?.isSymbolicLink == true || !(vid.contains(ext) || aud.contains(ext)) { continue }
+        let rel = String(u.path.dropFirst(proj.count + 1)).lowercased()
+        files.append(F(path: u.path, name: u.lastPathComponent, ext: ext, kb: ((v?.totalFileAllocatedSize ?? 0) + 1023) / 1024,
+                       bytes: v?.fileSize ?? 0, mod: v?.contentModificationDate ?? .distantPast, parts: rel.split(separator: "/").dropLast().map(String.init)))
+    }
+    if files.isEmpty { return [] }
+    let outside = outsideBySize(excluding: proj)
+    let steps = projectSteps(proj)
+    let scripts = projectScripts(proj)
+    let produced = Set(steps.compactMap { $0.output })
+    var byName: [String: [F]] = [:]
+    for f in files { byName[f.name, default: []].append(f) }
+    var facts: [String: (seconds: Double, rate: Double)] = [:]
+    for f in files where aud.contains(f.ext) { if let a = audioFacts(f.path) { facts[f.path] = a } }
+    // earlier stage: ffmpeg read exactly this one file and wrote a later file of the same length and no lower quality
+    var nextStage: [String: F] = [:]
+    for s in steps where s.ffmpeg && s.inputs.count == 1 {
+        guard let o = s.output, let i = s.inputs.first, i != o, produced.contains(i),
+              byName[i]?.count == 1, byName[o]?.count == 1, let a = byName[i]?.first, let b = byName[o]?.first,
+              lossless.contains(a.ext), lossless.contains(b.ext), b.mod >= a.mod,
+              let fa = facts[a.path], let fb = facts[b.path], abs(fa.seconds - fb.seconds) <= 0.5, fb.rate >= fa.rate else { continue }
+        nextStage[a.path] = b
+    }
+    let chainEnds = Set(nextStage.values.map { $0.path })
+    let now = Date()
+    var out: [SafeFile] = []
+    for f in files {
+        if now.timeIntervalSince(f.mod) < 600 || f.parts.contains(where: { inputs.contains($0) }) { continue }
+        let stem = (f.name as NSString).deletingPathExtension
+        // 1. the same bytes are saved on the Desktop, Downloads or Movies
+        if !scripts.contains(f.name) && !chainEnds.contains(f.path), let same = outside[f.bytes], let h = sha256File(f.path), let copy = same.first(where: { sha256File($0) == h }) {
+            out.append(SafeFile(path: f.path, kb: f.kb, why: "same file is saved at ~" + copy.dropFirst(NSHomeDirectory().count))); continue
+        }
+        // 2. an earlier stage of a chain whose later file is here
+        if var end = nextStage[f.path] {
+            var seen: Set<String> = [f.path]
+            while let n = nextStage[end.path], !seen.contains(end.path) { seen.insert(end.path); end = n }
+            if end.path != f.path { out.append(SafeFile(path: f.path, kb: f.kb, why: "earlier stage of \(end.name), which stays")); continue }
+        }
+        // 3. a low-rate copy made for transcription, with the full-quality audio beside it
+        if f.ext == "wav", let a = facts[f.path], a.rate <= 16000 {
+            let dir = (f.path as NSString).deletingLastPathComponent
+            if files.contains(where: { o in o.path != f.path && (o.path as NSString).deletingLastPathComponent == dir && (facts[o.path].map { $0.rate >= 44100 && $0.seconds >= a.seconds - 0.5 } ?? false) }) {
+                out.append(SafeFile(path: f.path, kb: f.kb, why: "16 kHz copy for transcription; full-quality audio stays")); continue
+            }
+        }
+        // 4. a test render, by name
+        if hasWord(stem, ["test", "tmp", "temp", "draft", "preview", "scratch"]) && !hasWord(stem, ["final", "master", "clean"]) {
+            out.append(SafeFile(path: f.path, kb: f.kb, why: "test render (name)"))
+        }
+    }
+    return out.sorted { $0.kb > $1.kb }
+}
+
+/// Newest change anywhere in a project (not counting caches).
+func lastChanged(_ proj: String) -> Date {
+    var newest = Date.distantPast
+    guard let en = FileManager.default.enumerator(at: URL(fileURLWithPath: proj), includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey], options: [.skipsHiddenFiles]) else { return newest }
+    while let u = en.nextObject() as? URL {
+        let v = try? u.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+        if v?.isDirectory == true { if ["node_modules", "venv"].contains(u.lastPathComponent) { en.skipDescendants() }; continue }
+        if let m = v?.contentModificationDate, m > newest { newest = m }
+    }
+    return newest
 }
 
 // MARK: - Finals (the render and cover worth keeping)
@@ -870,7 +1348,7 @@ enum PurgeKind: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .finished: return "Finished projects"
+        case .finished: return "Finished projects (media only)"
         case .testVideos: return "Test videos"
         case .olderVideos: return "Older versions"
         case .intermediates: return "Intermediate renders"
@@ -885,7 +1363,7 @@ enum PurgeKind: String, CaseIterable, Identifiable {
     }
     var blurb: String {
         switch self {
-        case .finished: return "Entire folders, scripts and code included. Only the final render and cover are saved first (Desktop › Code Beacon Finals)."
+        case .finished: return "Videos, audio, images and build folders of projects that are done. Scripts, code and documents stay. The final render and cover are saved to Desktop › Code Beacon Finals first."
         case .testVideos: return "Drafts, previews and samples rendered along the way."
         case .olderVideos: return "Earlier cuts (v1, voice-only…) once a newer or final render exists."
         case .intermediates: return "Renders left by build tools that the final was made from."
@@ -919,11 +1397,11 @@ enum PurgeKind: String, CaseIterable, Identifiable {
     var warning: String? {
         switch self {
         case .rawVideo, .rawAudio: return "can't be re-created"
-        case .finished: return "removes scripts too"
+        case .finished: return "keeps scripts and code"
         default: return nil
         }
     }
-    var careful: Bool { warning != nil }
+    var careful: Bool { self == .rawVideo || self == .rawAudio }
     /// Ticked in "What should Purge look for?" until the user changes it: old and test media only.
     var onByDefault: Bool { switch self { case .rawVideo, .rawAudio, .cache, .finished: return false; default: return true } }
 }
@@ -944,6 +1422,7 @@ struct PurgeItem: Identifiable {
     let project: String      // the folder that was scanned
     let why: String
     var on: Bool
+    var sweep = false        // a finished project: only its media is cleared, the rest of the folder stays
     var id: String { path }
     var name: String { (path as NSString).lastPathComponent }
     var rel: String { path.hasPrefix(project + "/") ? String(path.dropFirst(project.count + 1)) : path }
@@ -1338,7 +1817,11 @@ func scanPurge(_ proj: String, live: String, index: ClaudeIndex? = nil, root: St
         let kb = runDUDirs(p).first { $0.0 == p }?.1 ?? kb0
         guard let fin = assessFinished(p, kb: kb, live: live, activeCLIs: active), fin.done else { continue }
         let f = findFinals(p)
-        add(p, kb, true, .finished, "\(fin.videos) video\(fin.videos == 1 ? "" : "s") (\(sizeStr(fin.videoKB))), nothing running" + (f.isEmpty ? ". No final recognised, so nothing can be saved first" : ". Final saved to Desktop first"))
+        let sw = sweepMedia(p, includeRaw: false)
+        if sw.count == 0 { continue }
+        var item = PurgeItem(path: p, kb: sw.kb, isDir: false, kind: .finished, project: proj, why: "\(fin.videos) video\(fin.videos == 1 ? "" : "s"), nothing running. Clears media only" + (f.isEmpty ? "; no final recognised, so none can be saved first" : "; final saved to Desktop first") + (sw.rawKB > 0 ? "; raw footage (\(sizeStr(sw.rawKB))) stays" : ""), on: false)
+        item.sweep = true
+        items.append(item)
     }
     // skip units where a render or process is running right now
     var busy: [String] = []
@@ -1422,7 +1905,7 @@ final class PurgeModel: ObservableObject {
     /// What will actually be trashed: anything inside a selected folder goes with that folder, so it isn't counted twice.
     var selected: [PurgeItem] {
         let on = items.filter { $0.on }
-        let dirs = on.filter { $0.isDir }.map { $0.path + "/" }
+        let dirs = on.filter { $0.isDir || $0.sweep }.map { $0.path + "/" }
         return on.filter { it in !dirs.contains { it.path.hasPrefix($0) } }
     }
     var selectedKB: Int { selected.reduce(0) { $0 + $1.kb } }
@@ -1479,7 +1962,11 @@ final class PurgeModel: ObservableObject {
             for it in todo {
                 n += 1
                 if blocked.contains(where: { it.path == $0 || it.path.hasPrefix($0 + "/") }) { continue }
-                if FileManager.default.fileExists(atPath: it.path) {
+                if it.sweep {
+                    let (kb, errs) = clearMedia(it.path, includeRaw: false)
+                    freed += kb; if kb > 0 { done += 1 }
+                    for e in errs { DispatchQueue.main.async { self.failures.append(e) } }
+                } else if FileManager.default.fileExists(atPath: it.path) {
                     do { try FileManager.default.trashItem(at: URL(fileURLWithPath: it.path), resultingItemURL: nil); done += 1; freed += it.kb }
                     catch { DispatchQueue.main.async { self.failures.append("\(it.name): \(error.localizedDescription)") } }
                 }
@@ -1531,6 +2018,7 @@ final class Store: ObservableObject {
             scannedAt = d.object(forKey: "stAt") as? Date
         }
         smartContextHandler = { [weak self] c in self?.smartContext(c) }
+        Compactor.shared.say = { [weak self] t in self?.say(t) }
         dirKB = (d.dictionary(forKey: "stDirKB") as? [String: Int]) ?? [:]
         chatDirs = readChatDirs().chats
         load()
@@ -1559,16 +2047,16 @@ final class Store: ObservableObject {
                     let title = (d["title"] as? String) ?? "Untitled"
                     let act = (d["lastActivityAt"] as? Double) ?? 0
                     let cli = (d["cliSessionId"] as? String) ?? ""
-                    if cwd == projectsRoot && !cli.isEmpty {
+                    // folders a chat wrote into, wherever it was started (a chat opened in one project can build in another)
+                    let ownTop = cwd == projectsRoot ? "" : String(cwd.dropFirst(projectsRoot.count + 1).split(separator: "/").first ?? "")
+                    if !cli.isEmpty {
                         if scan { touch[cli] = touchedTops(cli, root: projectsRoot) }
-                        let tops = touch[cli] ?? []
-                        if !tops.isEmpty {
-                            for t in tops {
-                                used.insert(projectsRoot + "/" + t)
-                                cds.append(ChatDir(id: id + "|" + t, title: title, cwd: projectsRoot + "/" + t, activity: act, cli: cli))
-                            }
-                            continue
+                        let tops = (touch[cli] ?? []).filter { $0 != ownTop }
+                        for t in tops {
+                            used.insert(projectsRoot + "/" + t)
+                            cds.append(ChatDir(id: id + "|" + t, title: title, cwd: projectsRoot + "/" + t, activity: act, cli: cli))
                         }
+                        if cwd == projectsRoot && !tops.isEmpty { continue }
                     }
                     cds.append(ChatDir(id: id, title: title, cwd: cwd, activity: act, cli: cli))
                 }
@@ -1686,61 +2174,144 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Trash every finished sub-project of `parent` in one go (after a confirmation that names them).
+    /// Clears the media of every finished sub-project of `parent` in one go (after a confirmation that names them).
+    /// Scripts, code and documents stay, so a project can be picked up again.
     func trashFinished(_ parent: String) {
         let items = (kids[parent] ?? []).filter { fin[$0.path]?.done == true && $0.path.hasPrefix(projectsRoot + "/") }
         if items.isEmpty { return }
+        say("Looking through \(items.count) finished project\(items.count == 1 ? "" : "s")…")
         kq.async { [weak self] in
-            var finals: [String: Finals] = [:]
-            for e in items { finals[e.path] = findFinals(e.path) }
-            DispatchQueue.main.async { self?.confirmClearFinished(parent, items, finals) }
+            var finals: [String: Finals] = [:], sweeps: [String: MediaSweep] = [:]
+            var safe: [SafeFile] = [], newest = Date.distantPast
+            for e in items { finals[e.path] = findFinals(e.path); sweeps[e.path] = sweepMedia(e.path, includeRaw: true); safe += safeFiles(e.path); newest = max(newest, lastChanged(e.path)) }
+            let active = Date().timeIntervalSince(newest) < 3 * 86400
+            DispatchQueue.main.async { self?.confirmClearFinished(parent, items, finals, sweeps, safe, active) }
         }
     }
 
-    func confirmClearFinished(_ parent: String, _ items: [Entry], _ finals: [String: Finals]) {
+    func confirmClearFinished(_ parent: String, _ items0: [Entry], _ finals: [String: Finals], _ sweeps: [String: MediaSweep], _ safe: [SafeFile], _ active: Bool) {
+        let items = items0.filter { (sweeps[$0.path]?.count ?? 0) > 0 }
+        toast = ""
+        if items.isEmpty { say("Nothing to clear: those projects have no videos, audio or images in them."); return }
         let withF = items.filter { !(finals[$0.path]?.isEmpty ?? true) }
         let without = items.filter { finals[$0.path]?.isEmpty ?? true }
         let a = NSAlert()
-        a.messageText = "Move \(items.count) finished project\(items.count == 1 ? "" : "s") (\(sizeStr(items.reduce(0) { $0 + $1.kb }))) to the Trash?"
+        func mediaKB(_ e: Entry, raw: Bool) -> Int { sweeps[e.path].map { s in s.units.filter { raw || !$0.path.lowercased().split(separator: "/").contains { ["download", "downloads", "raw", "source", "sources", "input", "inputs", "footage", "capture", "captures", "dl", "reference", "references", "stems", "voice", "voices", "takes"].contains(String($0)) } }.reduce(0) { $0 + $1.kb } } ?? 0 }
+        let freeNoRaw = items.reduce(0) { $0 + mediaKB($1, raw: false) }
+        let freeAll = items.reduce(0) { $0 + mediaKB($1, raw: true) }
+        a.messageText = "Clear the media from \(items.count) finished project\(items.count == 1 ? "" : "s")?"
         var info = items.prefix(8).map { e -> String in
             let f = finals[e.path] ?? Finals()
-            return "• " + e.name + "  " + sizeStr(e.kb) + (f.isEmpty ? "  (no final recognised)" : "  → saves as “\(finalsName(e.path, f))”")
+            return "• " + e.name + "  clears " + sizeStr(mediaKB(e, raw: false)) + " of " + sizeStr(e.kb) + (f.isEmpty ? "  (no final recognised)" : "  → final saves as “\(finalsName(e.path, f))”")
         }.joined(separator: "\n")
-        info += "\n\nNothing is running on these, no active chat is using them, and nothing has changed in them for 15+ minutes."
-        if !withF.isEmpty {
-            info += "\n\nI can copy each project's final render and cover to Desktop › Code Beacon Finals first, then move the rest to the Trash."
-            if !without.isEmpty { info += " The \(without.count) with no recognised final stay untouched." }
-            a.addButton(withTitle: "Save finals & move to Trash")
-            a.addButton(withTitle: "Move all to Trash only")
-        } else {
-            info += "\n\nNo final renders were recognised, so nothing can be saved first. Everything goes to the Trash, so you can still put it back."
-            a.addButton(withTitle: "Move to Trash")
+        info += "\n\nWhat goes to the Trash: videos, audio, large images and rebuildable folders (node_modules, caches, Python environments). About \(sizeStr(freeNoRaw))."
+        info += "\nWhat stays: scripts, code, prompts, notes, documents, settings and site or app assets, so the project can be picked up again."
+        if !without.isEmpty {
+            info += "\n\n⚠️ No final video was recognised in \(without.prefix(4).map { $0.name }.joined(separator: ", ")). Clearing media there may trash the only copy of the finished video."
+        }
+        let safeKB = safe.reduce(0) { $0 + $1.kb }
+        if !safe.isEmpty {
+            info += "\n\nSafe files only (\(sizeStr(safeKB))): duplicates, earlier audio stages, transcription copies and test renders. Everything a change would need stays. The checkboxes below don't apply to it."
+        }
+        if !withF.isEmpty { info += "\n\nFinals can be copied to Desktop › Code Beacon Finals first." }
+        else { info += "\n\nNothing can be saved first. Everything removed goes to the Trash, so you can put it back." }
+        // button order: a project changed in the last few days is offered the safe clear first
+        var choices: [String] = withF.isEmpty ? ["all"] : ["save", "all"]
+        if !safe.isEmpty { if active { choices.insert("safe", at: 0) } else { choices.append("safe") } }
+        for c in choices {
+            a.addButton(withTitle: c == "safe" ? "Clear safe files only (\(sizeStr(safeKB)))…"
+                                 : c == "save" ? "Save finals first, then clear"
+                                 : withF.isEmpty ? "Clear media" : "Clear without saving finals")
         }
         a.informativeText = info
         a.alertStyle = .warning
         a.addButton(withTitle: "Cancel")
+        let raw = NSButton(checkboxWithTitle: "Also clear raw footage and audio (+\(sizeStr(max(0, freeAll - freeNoRaw))))", target: nil, action: nil)
+        raw.state = .off
+        let whole = NSButton(checkboxWithTitle: "Clear the project files too (\(sizeStr(items.reduce(0) { $0 + $1.kb })) in all)", target: nil, action: nil)
+        whole.state = .off
+        let warn = NSTextField(wrappingLabelWithString: "Warning: this moves the whole project folder to the Trash, including scripts, code, prompts and notes. You won't be able to pick the project up again unless you put it back from the Trash. A second confirmation follows.")
+        warn.font = .systemFont(ofSize: 11); warn.textColor = .systemRed
+        warn.preferredMaxLayoutWidth = 350
+        let stack = NSStackView(views: freeAll > freeNoRaw ? [raw, whole, warn] : [whole, warn])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 6
+        stack.frame = NSRect(x: 0, y: 0, width: 360, height: freeAll > freeNoRaw ? 112 : 84)
+        a.accessoryView = stack
         NSApp.activate(ignoringOtherApps: true)
         let r = a.runModal()
-        let save = !withF.isEmpty && r == .alertFirstButtonReturn
-        let go = withF.isEmpty ? r == .alertFirstButtonReturn : (r == .alertFirstButtonReturn || r == .alertSecondButtonReturn)
-        guard go else { return }
+        let wholeProject = whole.state == .on
+        let includeRaw = (raw.state == .on && freeAll > freeNoRaw) || wholeProject
+        let n = r.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        guard n >= 0, n < choices.count else { return }
+        if choices[n] == "safe" { confirmSafeClear(parent, safe); return }
+        let save = choices[n] == "save"
         let targets = save ? withF : items
+        if wholeProject {
+            let c = NSAlert()
+            c.messageText = "Move \(targets.count) whole project folder\(targets.count == 1 ? "" : "s") to the Trash?"
+            c.informativeText = targets.prefix(8).map { "• " + $0.name + "  " + sizeStr($0.kb) }.joined(separator: "\n")
+                + "\n\nEverything inside goes, scripts, code and notes included. To work on a project again you would have to put it back from the Trash."
+            c.alertStyle = .critical
+            c.addButton(withTitle: "Move whole project to Trash")
+            c.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard c.runModal() == .alertFirstButtonReturn else { return }
+        }
+        say(wholeProject ? "Moving the projects to the Trash…" : "Clearing media…")
         kq.async { [weak self] in
-            var done = 0, failed: [String] = []
+            var freed = 0, done = 0, failed: [String] = []
             for e in targets {
                 if save, let f = finals[e.path], let err = saveFinals(e.path, f) { failed.append("\(e.name): \(err)"); continue }
-                if (try? FileManager.default.trashItem(at: URL(fileURLWithPath: e.path), resultingItemURL: nil)) != nil { done += 1 }
+                if wholeProject {
+                    if (try? FileManager.default.trashItem(at: URL(fileURLWithPath: e.path), resultingItemURL: nil)) != nil { freed += e.kb; done += 1 }
+                    else { failed.append("\(e.name): couldn't move it to the Trash") }
+                    continue
+                }
+                let (kb, errs) = clearMedia(e.path, includeRaw: includeRaw)
+                freed += kb; done += 1; failed += errs
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.kids[parent] = nil; self.loadKids(parent, force: true); self.scanStorage()
-                var msg = "✅ Moved \(done) finished project\(done == 1 ? "" : "s") to the Trash"
-                if save && done > 0 { msg += " and saved their finals to Desktop › Code Beacon Finals" }
-                msg += "."
+                var msg = wholeProject ? "✅ Moved \(done) whole project\(done == 1 ? "" : "s") (\(sizeStr(freed))) to the Trash, scripts and code included."
+                                       : "✅ Cleared \(sizeStr(freed)) of media from \(done) project\(done == 1 ? "" : "s"). Scripts and code were kept. Everything is in the Trash."
+                if save && done > 0 { msg += " Finals saved to Desktop › Code Beacon Finals." }
                 if save && !without.isEmpty { msg += " \(without.count) with no recognised final were left alone." }
-                if let f = failed.first { msg = "Saved and moved \(done). Kept the rest: \(f)" }
+                if let f = failed.first { msg += " Problem: \(f)" }
                 self.say(msg)
                 if save && done > 0 { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: NSHomeDirectory() + "/Desktop/Code Beacon Finals")]) }
+            }
+        }
+    }
+
+    /// Lists every safe file with its reason, then trashes just those.
+    func confirmSafeClear(_ parent: String, _ safe: [SafeFile]) {
+        let a = NSAlert()
+        a.messageText = "Move \(safe.count) safe file\(safe.count == 1 ? "" : "s") (\(sizeStr(safe.reduce(0) { $0 + $1.kb }))) to the Trash?"
+        a.informativeText = "Check the list. Everything else in the project stays where it is."
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 440, height: 220)
+        if let t = scroll.documentView as? NSTextView {
+            t.isEditable = false; t.font = .systemFont(ofSize: 11); t.textColor = .labelColor
+            let root = parent + "/"
+            t.string = safe.map { f in (f.path.hasPrefix(root) ? String(f.path.dropFirst(root.count)) : f.path) + "  (" + sizeStr(f.kb) + ")\n    " + f.why }.joined(separator: "\n\n")
+        }
+        a.accessoryView = scroll
+        a.addButton(withTitle: "Move to Trash")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let todo = safe.filter { $0.path.hasPrefix(projectsRoot + "/") }
+        kq.async { [weak self] in
+            var freed = 0, done = 0, failed: [String] = []
+            for f in todo {
+                do { try FileManager.default.trashItem(at: URL(fileURLWithPath: f.path), resultingItemURL: nil); freed += f.kb; done += 1 }
+                catch { failed.append("\((f.path as NSString).lastPathComponent): \(error.localizedDescription)") }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.kids[parent] = nil; self.loadKids(parent, force: true); self.scanStorage()
+                self.say("✅ Moved \(done) safe file\(done == 1 ? "" : "s") (\(sizeStr(freed))) to the Trash. Everything a change needs is still there." + (failed.first.map { " Problem: " + $0 } ?? ""))
             }
         }
     }
@@ -2152,6 +2723,7 @@ struct Card: View {
     let chat: Chat
     let now: Date
     @ObservedObject var prefs: Prefs
+    @ObservedObject var compactor = Compactor.shared
     @State private var hover = false
     var tone: Color { Tone.of(chat.status) }
     var isCollapsed: Bool { chat.status == .done && prefs.collapsedIDs.contains(chat.id) }
@@ -2258,11 +2830,17 @@ struct Card: View {
 
     func footer(_ st: Stats?) -> some View {
         let model = st.map { $0.model.isEmpty ? "" : " · " + shortModel($0.model) } ?? ""
-        return HStack(spacing: 8) {
+        let ready = compactor.ready.contains(chat.cli)
+        return VStack(alignment: .leading, spacing: 7) {
             Text("\(chat.cwd) · \(chat.turns) turns" + model).font(.ui(10.5)).foregroundStyle(Color.secondary).lineLimit(1)
                 .help([chat.effort, chat.mode].filter { !$0.isEmpty }.joined(separator: " · "))
-            Spacer(minLength: 4)
-            Chip(symbol: "sparkles", title: "Smart context", help: "Make a short brief of this chat and open a new session with it typed in") { smartContextHandler?(chat) }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                Chip(symbol: ready ? "checkmark.circle.fill" : "arrow.down.right.and.arrow.up.left", title: ready ? "Compact now" : "Compact",
+                     help: ready ? "The handoff is complete. Paste /compact into this chat, then press Enter."
+                                 : "Save a handoff file and paste a prompt into this chat so Claude completes it. Then press this again to compact.") { compactor.press(chat) }
+                Chip(symbol: "sparkles", title: "Smart context", help: "Make a short brief of this chat and open a new session with it typed in") { smartContextHandler?(chat) }
+            }
         }
     }
 
@@ -2429,11 +3007,11 @@ struct StorageView: View {
                 Button { store.trashFinished(e.path) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill").font(.ui(11, .semibold))
-                        Text("Clear \(doneKids.count) finished project\(doneKids.count == 1 ? "" : "s") · \(sizeStr(doneKids.reduce(0) { $0 + $1.kb }))").font(.ui(11.5, .semibold))
+                        Text("Clear media from \(doneKids.count) finished project\(doneKids.count == 1 ? "" : "s")").font(.ui(11.5, .semibold))
                     }
                     .foregroundStyle(Tone.doneText).frame(maxWidth: .infinity).padding(.vertical, 7)
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.done.opacity(0.14)))
-                }.buttonStyle(.plain).help("Nothing is running on these and they are idle: move them all to the Trash")
+                }.buttonStyle(.plain).help("Nothing is running on these and they are idle. Videos, audio and images go to the Trash; scripts, code and documents stay.")
             }
             if store.loadingKids.contains(e.path) && store.kids[e.path] == nil {
                 HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Looking inside…").font(.ui(11)).foregroundStyle(Color.secondary) }
@@ -3460,7 +4038,7 @@ struct PurgeView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("What should Purge look for?").font(.ui(15, .semibold))
-                        Text("Only the types you tick are searched. Scripts, code and documents are never listed, unless you turn on whole projects.")
+                        Text("Only the types you tick are searched. Scripts, code and documents are never listed.")
                             .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
                     }.padding(.horizontal, 4)
                     ForEach(purgeGroups, id: \.title) { g in
@@ -3552,8 +4130,8 @@ struct PurgeView: View {
                     .frame(width: 230)
             }
             Bar(color: Tone.info, value: m.totalKB > 0 ? max(0.02, Double(m.selectedKB) / Double(m.totalKB)) : 0.02, height: 4)
-            Text(m.preset == 0 ? "Quick ticks leftovers that rebuild or are superseded. Raw files and whole projects stay."
-                 : m.preset == 1 ? "Deep ticks everything listed, including raw files. Whole projects are only ticked by hand."
+            Text(m.preset == 0 ? "Quick ticks leftovers that rebuild or are superseded. Raw files and finished projects stay."
+                 : m.preset == 1 ? "Deep ticks everything listed, including raw files. Finished projects are only ticked by hand."
                  : "Pick exactly what you want below.")
                 .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -3628,7 +4206,7 @@ struct PurgeView: View {
                 Image(systemName: "lock.shield.fill").font(.ui(15)).foregroundStyle(Tone.doneText)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Always kept").font(.ui(13, .semibold))
-                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus app and site assets. Code and documents stay unless you tick a whole project. Only files Claude created or worked on (read from \(m.chatsRead) chats) are ever listed, so your own footage is never offered. Anything changed in the last 2 hours is skipped.")
+                    Text("\(m.keeps.filter { !$0.isCover }.count) final render\(m.keeps.filter { !$0.isCover }.count == 1 ? "" : "s"), \(m.keeps.filter { $0.isCover }.count) cover\(m.keeps.filter { $0.isCover }.count == 1 ? "" : "s"), plus app and site assets, code, scripts and documents. Only files Claude created or worked on (read from \(m.chatsRead) chats) are ever listed, so your own footage is never offered. Anything changed in the last 2 hours is skipped.")
                         .font(.ui(11)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
@@ -3660,11 +4238,6 @@ struct PurgeView: View {
                         Text("Copies each final video and cover to Desktop › Code Beacon Finals, then checks the copy.").font(.ui(10.5)).foregroundStyle(Color.secondary)
                     }
                 }.toggleStyle(.switch).controlSize(.small)
-            }
-            let whole = m.selected.filter { $0.kind == .finished }.count
-            if whole > 0 {
-                Badge(symbol: "exclamationmark.triangle.fill", text: "\(whole) whole project folder\(whole == 1 ? "" : "s") ticked: every file inside, scripts included, goes to the Trash.", color: Tone.needText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             Text("Everything goes to the Trash, so you can put it back.").font(.ui(11)).foregroundStyle(Color.secondary).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 10) {
@@ -4078,6 +4651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pos = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
         pos.submenu = positionMenu()
         menu.addItem(pos)
+        menu.addItem(compactWindowMenu())
         menu.addItem(blockItem("Show in the Dock", on: ud.bool(forKey: "showDockIcon") || prefs.dock == 3, enabled: prefs.dock != 3) { [weak self] in
             guard let self = self else { return }
             self.ud.set(!self.ud.bool(forKey: "showDockIcon"), forKey: "showDockIcon")

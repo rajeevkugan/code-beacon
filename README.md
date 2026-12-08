@@ -16,6 +16,14 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
   the brief already typed in (not sent). Pick a different model, press Enter, and it carries on with far fewer tokens
   than dragging the full history along.
 
+- 🗜️ **Compact** on a card keeps a chat's knowledge when you compact it, in two steps. First it saves a handoff file in a
+  `claude-handoffs` folder inside the chat's project (ignored by git) and puts a prompt in the chat asking Claude to
+  complete it; you press Enter. Once Claude has done that, the button reads **Compact now** and puts the `/compact`
+  command in the chat; you press Enter again. Code Beacon never presses Enter. With Accessibility permission it pastes
+  for you, otherwise press ⌘V.
+- **Auto-compact at** (gear or menu bar item): 600k tokens, 1M, or Claude's automatic setting. It edits
+  `~/.claude/settings.json` for every model and keeps a backup.
+
 **Performance (the gauge icon in the header)**
 - Hover it for a live look at your Mac: CPU and memory with a short history graph, swap, disk space, memory pressure,
   and thermal state. The icon carries a small green, amber or red dot so you can tell at a glance.
@@ -23,7 +31,8 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 - A top-processes list (by CPU or memory) shows what else is busy. Click the icon, or the pin in the card, to keep it open.
 
 **Storage tab**
-- Shows how much disk your project folders use, by chat or by folder.
+- Shows how much disk your project folders use, by chat or by folder, including folders a chat wrote into from
+  somewhere else.
 - Tap a folder to see what's inside; magnifier = show in Finder, trash = move to Trash (you confirm first).
 - ✨ **Purge leftovers…** (on the Storage summary, or inside any project) opens a pop-up that first asks **what to look
   for**. Only the types you tick are searched, and your choice is remembered. It then shows how much each type would
@@ -42,19 +51,24 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
     - **Raw video and raw audio**: downloads, source footage, voice takes and music used in the mix. They can't be
       re-created, so they start unticked in the results too.
     - **Caches & build folders**: `node_modules`, build output, temp folders, Python environments.
-    - **Finished projects**: whole sub-project folders that are done (finished videos, nothing running, no chat working
-      on them, untouched for 15+ minutes), **scripts and code included**. They are only ever ticked by hand, a red
-      warning shows when one is, and this choice is not remembered. Their final render and cover are copied to
+    - **Finished projects (media only)**: the videos, audio, images and build folders of sub-projects that are done
+      (finished videos, nothing running, no chat working on them, untouched for 15+ minutes). Scripts, code and documents
+      stay. They are only ever ticked by hand, and their final render and cover are copied to
       Desktop › Code Beacon Finals first.
   - **Change file types** in the results takes you back to the first screen.
-  - Pick **Quick** (safe leftovers only), **Deep** (everything listed except whole projects) or **Custom**. Optionally
+  - Pick **Quick** (safe leftovers only), **Deep** (everything listed except finished projects) or **Custom**. Optionally
     back the finals up to the Desktop first. Everything goes to the Trash, so it is undoable.
   - **Only Claude's own files.** Purge reads your Claude chats to see which folders and files Claude created or
     worked on, and only ever lists those. Your own footage and files are never offered, even if they sit in a project
     folder.
   - **Always kept:** final renders and covers, app and site assets, anything changed in the last 2 hours, and any
-    folder where a render or process is running right now. Code and documents are never listed unless you turn on
-    whole projects or caches.
+    folder where a render or process is running right now. Code and documents are never listed, apart from what sits inside caches if you turn those on.
+- **Clear media from finished projects** (inside a project) removes videos, audio, large images and rebuildable
+  folders. Scripts, code, documents and app or site assets stay. Raw footage and audio stay unless you tick them.
+  - **Clear safe files only** lists just the files it can justify, each with its reason: identical copies saved on the
+    Desktop, Downloads or Movies, earlier audio stages, 16 kHz transcription copies and test renders.
+  - **Clear the project files too** moves whole project folders to the Trash, after a second confirmation.
+  - It warns when no final video is recognised. Always read the list before confirming: everything goes to the Trash.
 - **Keeps your finals.** Before a project folder is trashed, Code Beacon looks for its final render and cover (the files
   in a `batch` delivery folder, anything named "final", or the newest render in `out`). It offers to copy them to
   Desktop › Code Beacon Finals › <readable name, e.g. gta6-purple-mclaren> first, checks every copy, then moves everything else to the Trash.

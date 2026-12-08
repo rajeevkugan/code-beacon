@@ -7,12 +7,18 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 
 ## What's new
 
-### 0.7.1 · December 8, 2026
-- A new version now sends one macOS notification (it appears as Script Editor), puts an orange dot beside the menu bar
-  icon, and adds **Update to …** at the top of the menu.
+### 0.8 · December 8, 2026
+- **Supabase Connections** window (gear or menu bar menu): one named connection per project or organization, all signed
+  in at once, so you no longer disconnect and reconnect.
+- Pick a chat for each connection; it opens with a line telling it which one to use.
+- New connections are read-only until you allow writing.
 
 <details>
 <summary>Earlier versions</summary>
+
+### 0.7.1 · December 8, 2026
+- A new version now sends one macOS notification (it appears as Script Editor), puts an orange dot beside the menu bar
+  icon, and adds **Update to …** at the top of the menu.
 
 ### 0.7 · December 8, 2026
 - **Compact** button on each chat: saves a handoff file, has Claude complete it, then compacts. You press Enter.
@@ -85,6 +91,16 @@ Full notes for each version are on the [Releases](../../releases) page.
   and thermal state. The icon carries a small green, amber or red dot so you can tell at a glance.
 - It also shows what Claude is costing you: how many Code sessions are running and their combined CPU and memory.
 - A top-processes list (by CPU or memory) shows what else is busy. Click the icon, or the pin in the card, to keep it open.
+
+**Supabase Connections (gear or menu bar menu)**
+- Supabase sign-in covers one organization at a time. This window keeps a separate named connection for each project or
+  organization (`supabase-<name>`), so they are all signed in together.
+- **Add** a name and, if you like, a project ref (Supabase › Project Settings › General) to lock it to one project.
+- **Sign in** opens Terminal and your browser; choose the matching organization there.
+- **Read-only** is the default for new connections. Allowing writing asks first, and you sign in again.
+- **Chat** selector: pick a chat and it opens with a line telling it to use only that connection. That is an
+  instruction, not a lock: read-only is what prevents changes.
+- Needs the `claude` command line tool. Chats opened before a connection was added need the Claude app restarted.
 
 **Storage tab**
 - Shows how much disk your project folders use, by chat or by folder, including folders a chat wrote into from

@@ -3515,7 +3515,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.7.1"
+let appVersion = "0.8"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -4315,6 +4315,11 @@ func statusTitle(_ running: Int, _ need: Int, update: Bool) -> NSAttributedStrin
 
 /// Newest first. Add an entry here with every release; keep it the same as the README's "What's new".
 let releaseNotes: [(version: String, items: [(symbol: String, title: String, text: String)])] = [
+    ("0.8", [
+        ("cylinder.split.1x2", "Supabase Connections", "One named connection per project, all signed in at once. Find it in the gear menu."),
+        ("bubble.left.and.text.bubble.right", "Pick a chat for each connection", "The chat opens with a line telling it which connection to use. You press Enter."),
+        ("lock", "Read-only by default", "New connections only read until you allow writing."),
+    ]),
     ("0.7.1", [
         ("bell.badge", "You'll know when there's an update", "One macOS notification for each new version. It shows up as Script Editor."),
         ("circle.fill", "A dot in the menu bar", "An orange dot stays beside the icon until you update, with Update at the top of the menu."),
@@ -4395,6 +4400,317 @@ final class WhatsNewController {
         window = w
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
+    }
+}
+
+// MARK: - Supabase connections (one named connection per project, all signed in at once)
+
+struct DBConnection: Identifiable, Equatable {
+    let name: String
+    var ref: String            // "" = every project of the organization chosen at sign-in
+    var readOnly: Bool
+    var id: String { name }
+    var url: String { supabaseURL(ref: ref, readOnly: readOnly) }
+}
+
+func supabaseURL(ref: String, readOnly: Bool) -> String {
+    var q: [String] = []
+    if !ref.isEmpty { q.append("project_ref=\(ref)") }
+    if readOnly { q.append("read_only=true") }
+    return "https://mcp.supabase.com/mcp" + (q.isEmpty ? "" : "?" + q.joined(separator: "&"))
+}
+
+/// The Supabase connections in Claude Code's user settings (~/.claude.json). Only names and addresses are read.
+func readConnections(_ file: String = NSHomeDirectory() + "/.claude.json") -> [DBConnection] {
+    guard let d = FileManager.default.contents(atPath: file), let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let servers = j["mcpServers"] as? [String: Any] else { return [] }
+    return servers.compactMap { name, v -> DBConnection? in
+        guard let u = (v as? [String: Any])?["url"] as? String, let c = URLComponents(string: u), c.host == "mcp.supabase.com" else { return nil }
+        let items = c.queryItems ?? []
+        return DBConnection(name: name, ref: items.first { $0.name == "project_ref" }?.value ?? "", readOnly: items.first { $0.name == "read_only" }?.value == "true")
+    }.sorted { $0.name < $1.name }
+}
+
+func claudeCLI() -> String? {
+    [NSHomeDirectory() + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"].first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+/// Runs Claude Code's own command (never a shell), from the home folder.
+func runClaude(_ args: [String]) -> (ok: Bool, out: String) {
+    guard let exe = claudeCLI() else { return (false, "The claude command wasn't found.") }
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+    p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+    p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
+    do { try p.run() } catch { return (false, error.localizedDescription) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 60) { if p.isRunning { p.terminate() } }
+    let d = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus == 0, String(decoding: d, as: UTF8.self))
+}
+
+func validConnectionName(_ s: String) -> Bool { s.range(of: "^[a-z0-9][a-z0-9-]{1,40}$", options: .regularExpression) != nil }
+func validProjectRef(_ s: String) -> Bool { s.isEmpty || s.range(of: "^[a-z0-9]{20}$", options: .regularExpression) != nil }
+
+/// The recent chats, for picking one inside the Connections window.
+var chatsNow: () -> [Chat] = { [] }
+
+func connectionLine(_ name: String) -> String { "Use the \(name) connection for Supabase in this chat, and no other Supabase connection." }
+
+final class ConnectionsModel: ObservableObject {
+    /// connection name -> ids of the chats it was sent to, newest first
+    @Published var sentTo: [String: [String]] = (UserDefaults.standard.dictionary(forKey: "connectionChats") as? [String: [String]]) ?? [:] {
+        didSet { UserDefaults.standard.set(sentTo, forKey: "connectionChats") }
+    }
+
+    /// Titles are remembered too, so the selection still reads properly once a chat leaves the recent list.
+    @Published var titles: [String: String] = (UserDefaults.standard.dictionary(forKey: "connectionChatTitles") as? [String: String]) ?? [:] {
+        didSet { UserDefaults.standard.set(titles, forKey: "connectionChatTitles") }
+    }
+
+    /// The chat selected for a connection: its id and the best title we have.
+    func selected(_ name: String) -> (id: String, title: String, chat: Chat?)? {
+        guard let id = sentTo[name]?.first else { return nil }
+        let chat = chatsNow().first { $0.id == id }
+        return (id, chat?.title ?? titles[id] ?? "Chat", chat)
+    }
+
+    /// One chat per connection and one connection per chat.
+    func use(_ c: DBConnection, in chat: Chat) {
+        for k in Array(sentTo.keys) where sentTo[k]?.first == chat.id { sentTo[k] = nil }
+        sentTo[c.name] = [chat.id]
+        titles[chat.id] = chat.title
+        send(c, to: chat)
+    }
+
+    func send(_ c: DBConnection, to chat: Chat) {
+        message = "Opening “\(chat.title)”. Check the line is there, then press Enter. A chat opened before this connection was added needs the Claude app restarted."
+        Compactor.shared.deliver(connectionLine(c.name), to: chat, what: "The connection line") {}
+    }
+
+    func pickChat(_ c: DBConnection) {
+        let menu = NSMenu()
+        let chats = chatsNow()
+        if chats.isEmpty { menu.addItem(blockItem("No recent chats", enabled: false) {}) }
+        for (title, status) in [("Needs you", Chat.Status.action), ("Running", .working), ("Recent", .done)] {
+            let group = chats.filter { $0.status == status }.prefix(status == .done ? 15 : 10)
+            if group.isEmpty { continue }
+            let head = NSMenuItem(title: title, action: nil, keyEquivalent: ""); head.isEnabled = false
+            menu.addItem(head)
+            for chat in group {
+                menu.addItem(blockItem("   " + clip(chat.title, 48) + "  ·  " + chat.cwd, on: sentTo[c.name]?.first == chat.id) { [weak self] in self?.use(c, in: chat) })
+            }
+        }
+        menu.addItem(.separator())
+        if let sel = selected(c.name) {
+            if let chat = sel.chat { menu.addItem(blockItem("Send the line to “\(clip(sel.title, 30))” again") { [weak self] in self?.send(c, to: chat) }) }
+            menu.addItem(blockItem("Clear selection") { [weak self] in self?.sentTo[c.name] = nil })
+        }
+        menu.addItem(blockItem("Just copy the line") { [weak self] in self?.copyPrompt(c) })
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @Published var list: [DBConnection] = []
+    @Published var status: [String: String] = [:]      // name -> "Connected", "Needs sign-in", "Unreachable"
+    @Published var busy = false
+    @Published var message = ""
+    @Published var newName = ""
+    @Published var newRef = ""
+    @Published var newReadOnly = true
+    private let q = DispatchQueue(label: "connections", qos: .userInitiated)
+
+    func reload() {
+        list = readConnections()
+        for c in list {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let r = runClaude(["mcp", "get", c.name]).out
+                let s = r.contains("Needs authentication") ? "Needs sign-in" : r.contains("✔ Connected") ? "Connected" : "Unreachable"
+                DispatchQueue.main.async { self?.status[c.name] = s }
+            }
+        }
+    }
+
+    /// Signing in happens in Terminal: Claude Code opens the browser, and the user approves there.
+    func signIn(_ name: String) {
+        guard validConnectionName(name), let exe = claudeCLI() else { message = "Couldn't start the sign-in."; return }
+        let dir = NSHomeDirectory() + "/Library/Application Support/CodeBeacon"
+        let file = dir + "/sign-in.command"
+        let script = "#!/bin/sh\ncd \"$HOME\"\n\"\(exe)\" mcp login \(name)\necho\necho 'You can close this window.'\n"
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try script.write(toFile: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file)
+            NSWorkspace.shared.open(URL(fileURLWithPath: file))
+            message = "A Terminal window opened. Approve in your browser (pick the right organization), then press Refresh."
+        } catch { message = "Couldn't start the sign-in (\(error.localizedDescription))." }
+    }
+
+    private func change(_ say: String, _ work: @escaping () -> (Bool, String)) {
+        busy = true; message = ""
+        q.async { [weak self] in
+            let (ok, out) = work()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.busy = false
+                self.message = ok ? say : "That didn't work: " + String(out.suffix(200))
+                self.status = [:]
+                self.reload()
+            }
+        }
+    }
+
+    func add() {
+        var name = newName.lowercased().trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "-")
+        if !name.hasPrefix("supabase-") { name = "supabase-" + name }
+        let ref = newRef.lowercased().trimmingCharacters(in: .whitespaces)
+        if newName.trimmingCharacters(in: .whitespaces).isEmpty || !validConnectionName(name) { message = "Give it a short name: letters, numbers and dashes."; return }
+        if !validProjectRef(ref) { message = "A project ref is 20 letters and numbers (Supabase › Project Settings › General). Leave it empty for the whole organization."; return }
+        if list.contains(where: { $0.name == name }) { message = "There is already a connection called \(name)."; return }
+        let url = supabaseURL(ref: ref, readOnly: newReadOnly)
+        newName = ""; newRef = ""; newReadOnly = true
+        change("Added \(name). Press Sign in.") { let r = runClaude(["mcp", "add", "--scope", "user", "--transport", "http", name, url]); return (r.ok, r.out) }
+    }
+
+    func confirm(_ title: String, _ text: String, _ button: String) -> Bool {
+        let a = NSAlert()
+        a.messageText = title; a.informativeText = text; a.alertStyle = .warning
+        a.addButton(withTitle: button); a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    func setReadOnly(_ c: DBConnection, _ on: Bool) {
+        guard validConnectionName(c.name), on != c.readOnly else { return }
+        let text = on ? "Chats will only be able to read this database."
+                      : "Chats will be able to change this database, its storage and functions."
+        if !confirm(on ? "Make \(c.name) read-only?" : "Let chats write through \(c.name)?", text + "\n\nYou'll need to sign in to it again.", on ? "Make read-only" : "Allow writing") { return }
+        let url = supabaseURL(ref: c.ref, readOnly: on)
+        change("Changed \(c.name). Press Sign in, then start a new chat.") {
+            let gone = runClaude(["mcp", "remove", c.name, "-s", "user"])
+            if !gone.ok { return (false, gone.out) }
+            let r = runClaude(["mcp", "add", "--scope", "user", "--transport", "http", c.name, url])
+            if !r.ok { _ = runClaude(["mcp", "add", "--scope", "user", "--transport", "http", c.name, c.url]) }   // put the old one back
+            return (r.ok, r.out)
+        }
+    }
+
+    func remove(_ c: DBConnection) {
+        guard validConnectionName(c.name), confirm("Remove \(c.name)?", "Chats will no longer have this connection. Your Supabase project is not touched.", "Remove") else { return }
+        change("Removed \(c.name).") {
+            _ = runClaude(["mcp", "logout", c.name])
+            let r = runClaude(["mcp", "remove", c.name, "-s", "user"]); return (r.ok, r.out)
+        }
+    }
+
+    func copyPrompt(_ c: DBConnection) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(connectionLine(c.name), forType: .string)
+        message = "Copied. Paste it into the chat that should use \(c.name)."
+    }
+}
+
+struct ConnectionsView: View {
+    @ObservedObject var m: ConnectionsModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Supabase connections").font(.ui(18, .semibold))
+                    Text("All stay signed in together. New chats can use any of them.").font(.ui(11.5)).foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                Button("Refresh") { m.status = [:]; m.reload() }.buttonStyle(.plain).font(.ui(12, .medium)).foregroundStyle(Tone.infoText)
+            }.padding(.horizontal, 22).padding(.top, 34).padding(.bottom, 14)
+            Hairline()
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if m.list.isEmpty { Text("No Supabase connections yet. Add one below.").font(.ui(12)).foregroundStyle(Color.secondary) }
+                    ForEach(m.list) { row($0) }
+                    addCard
+                }.padding(.horizontal, 22).padding(.vertical, 14)
+            }
+            if !m.message.isEmpty {
+                Hairline()
+                Text(m.message).font(.ui(11.5)).foregroundStyle(Color.secondary).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 22).padding(.vertical, 10)
+            }
+        }
+        .frame(width: 520, height: 640, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .disabled(m.busy)
+    }
+
+    func row(_ c: DBConnection) -> some View {
+        let s = m.status[c.name] ?? "Checking…"
+        let color = s == "Connected" ? Tone.done : s == "Checking…" ? Color.gray : Tone.need
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                StatusDot(color: color, pulse: false)
+                Text(c.name).font(.ui(13, .semibold)).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(s).font(.ui(11, .medium)).foregroundStyle(Color.secondary)
+            }
+            Text((c.ref.isEmpty ? "Every project in the organization you signed in to" : "Project \(c.ref)") + " · " + (c.readOnly ? "read-only" : "can make changes"))
+                .font(.ui(11)).foregroundStyle(c.readOnly ? Color.secondary : Tone.runText).lineLimit(1)
+            let sel = m.selected(c.name)
+            HStack(spacing: 6) {
+                Text("Chat").font(.ui(11)).foregroundStyle(Color.secondary)
+                Button { m.pickChat(c) } label: {
+                    HStack(spacing: 6) {
+                        if let chat = sel?.chat { StatusDot(color: Tone.of(chat.status), pulse: false) }
+                        Text(sel?.title ?? "Choose chat…").font(.ui(11.5, sel == nil ? .regular : .semibold)).lineLimit(1)
+                            .foregroundStyle(sel == nil ? Color.secondary : Color.primary)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.up.chevron.down").font(.ui(9, .semibold)).foregroundStyle(Color.secondary)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07)))
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Pick a chat: it opens with a line telling it to use this connection. You press Enter.")
+                if let sel = sel {
+                    SmallButton(symbol: "arrow.up.right", help: "Open this chat") { if let u = URL(string: "claude://claude.ai/epitaxy/\(sel.id)") { NSWorkspace.shared.open(u) } }
+                }
+            }
+            HStack(spacing: 6) {
+                Chip(symbol: "person.badge.key", title: s == "Connected" ? "Sign in again" : "Sign in", help: "Opens Terminal and your browser to approve") { m.signIn(c.name) }
+                Chip(symbol: c.readOnly ? "lock.open" : "lock", title: c.readOnly ? "Allow writing" : "Read-only", help: "Change what chats may do through this connection") { m.setReadOnly(c, !c.readOnly) }
+                Spacer(minLength: 0)
+                Chip(symbol: "trash", title: "Remove", help: "Remove this connection from Claude") { m.remove(c) }
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).surface()
+    }
+
+    var addCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Add a connection").font(.ui(12.5, .semibold))
+            TextField("Name, for example clientx", text: $m.newName).textFieldStyle(.roundedBorder).font(.ui(12))
+            TextField("Project ref (leave empty for the whole organization)", text: $m.newRef).textFieldStyle(.roundedBorder).font(.ui(12))
+            HStack {
+                Toggle("Read-only", isOn: $m.newReadOnly).toggleStyle(.checkbox).font(.ui(12))
+                Spacer()
+                Chip(symbol: "plus", title: "Add", help: "Add it to Claude Code") { m.add() }
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).surface()
+    }
+}
+
+final class ConnectionsController {
+    static let shared = ConnectionsController()
+    var window: NSWindow?
+    func show() {
+        window?.close()
+        let m = ConnectionsModel()
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.isReleasedWhenClosed = false
+        w.contentView = NSHostingView(rootView: ConnectionsView(m: m))
+        w.center()
+        window = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        m.reload()
     }
 }
 
@@ -4765,6 +5081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pos.submenu = positionMenu()
         menu.addItem(pos)
         menu.addItem(compactWindowMenu())
+        menu.addItem(blockItem("Supabase Connections…") { ConnectionsController.shared.show() })
         menu.addItem(blockItem("Show in the Dock", on: ud.bool(forKey: "showDockIcon") || prefs.dock == 3, enabled: prefs.dock != 3) { [weak self] in
             guard let self = self else { return }
             self.ud.set(!self.ud.bool(forKey: "showDockIcon"), forKey: "showDockIcon")
@@ -4940,10 +5257,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Quit Code Beacon", action: #selector(quit), keyEquivalent: "q").target = self
         appItem.submenu = appMenu
+        // without an Edit menu, ⌘V and ⌘C do nothing in text fields
+        let editItem = NSMenuItem(), editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu; mainMenu.addItem(editItem)
         NSApp.mainMenu = mainMenu
         startPointerWatch()
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.layout() }
 
+        chatsNow = { [weak self] in self?.store.chats ?? [] }
         activeCLIsNow = { [weak self] in self?.store.chats.filter { $0.status != .done }.map { $0.cli } ?? [] }
         purgeHandler = { [weak self] projects, title in
             guard let self = self else { return }

@@ -5,6 +5,58 @@ and shows every Code chat at a glance, so you don't have to scroll the sidebar t
 
 Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 
+## What's new
+
+### Coming next (in the source, not in a release yet)
+Build from source to try these now. The zip download and **Update now** still give you 0.6.2.
+- **Compact** button on each chat: saves a handoff file, has Claude complete it, then compacts. You press Enter.
+- **Auto-compact at** 600k, 1M or Claude's automatic setting, from the gear menu.
+- **Clear media from finished projects** keeps your scripts, code and documents. New **Clear safe files only** option,
+  and a separate tick box (with a second confirmation) to remove the project files too.
+- The Storage tab also lists folders a chat wrote into from somewhere else.
+- Fixed: a chat no longer shows as running after it is compacted, or after reading text that mentions a background task.
+
+### 0.6.2 · December 3, 2026
+- Purge asks **what to look for** before it searches. Raw files, caches and finished projects are off unless you turn
+  them on. (In 0.6 and 0.6.1, whole projects were ticked by default.)
+- New **Test & old audio** type, and **Change file types** in the results.
+- A folder of numbered images that also holds scripts is no longer treated as a frame dump.
+
+<details>
+<summary>Earlier versions</summary>
+
+### 0.6.1 · December 2, 2026
+- New app icon, in the Dock and in the panel header.
+- Dock-icon mode opens over the icon instead of from the middle of the screen.
+- Purge lists finished projects, saving the final render and cover to the Desktop first.
+- No more automatic System Settings pop-up when choosing the Dock-icon position.
+
+### 0.6 · December 2, 2026
+- More places to put it: bottom or top shelf, Dock icon, menu bar.
+- New header buttons (gauge, pin, gear) and an open-delay slider.
+- Pinned performance card, explanations for memory pressure and swap, and a button to quit a busy process.
+- Much lighter on CPU.
+
+### 0.5 · December 1, 2026
+- Purge also finds older versions of videos delivered to Desktop or Downloads.
+
+### 0.4 · December 1, 2026
+- **Update now**: download, check and install a new version from inside the app.
+
+### 0.3 · December 1, 2026
+- Update notices, and the version number in the footer.
+
+### 0.2 · December 1, 2026
+- **Purge**: choose which kinds of leftovers to remove; finals and covers are kept.
+- Floating and docked window, performance card, Liquid Glass on macOS 26 and newer.
+
+### 0.1 · December 1, 2026
+- First release.
+
+</details>
+
+Full notes for each version are on the [Releases](../../releases) page.
+
 ## What it does
 
 **Chats tab**

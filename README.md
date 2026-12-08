@@ -7,6 +7,13 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 
 ## What's new
 
+### 0.7.1 · December 8, 2026
+- A new version now sends one macOS notification (it appears as Script Editor), puts an orange dot beside the menu bar
+  icon, and adds **Update to …** at the top of the menu.
+
+<details>
+<summary>Earlier versions</summary>
+
 ### 0.7 · December 8, 2026
 - **Compact** button on each chat: saves a handoff file, has Claude complete it, then compacts. You press Enter.
 - **Auto-compact at** 600k, 1M or Claude's automatic setting, from the gear menu.
@@ -15,9 +22,6 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 - The Storage tab also lists folders a chat wrote into from somewhere else.
 - A **What's new** pop-up after each update, also in the menu as **What's New…**.
 - Fixed: a chat no longer shows as running after it is compacted, or after reading text that mentions a background task.
-
-<details>
-<summary>Earlier versions</summary>
 
 ### 0.6.2 · December 3, 2026
 - Purge asks **what to look for** before it searches. Raw files, caches and finished projects are off unless you turn
@@ -143,8 +147,9 @@ Full notes for each version are on the [Releases](../../releases) page.
 ## Updates
 
 Code Beacon shows its version in the footer. About once a day it looks at this project's public releases page and, if a
-newer version exists, shows an **Update available** banner (or use **Check for Updates…** in the menu bar item). Nothing
-about you is sent.
+newer version exists, shows an **Update available** banner (or use **Check for Updates…** in the menu bar item). It also
+sends one macOS notification for that version (shown as Script Editor), puts an orange dot beside the menu bar icon and
+adds **Update to …** to the top of the menu. Nothing about you is sent.
 
 Press **Update now** in the banner and Code Beacon asks you to confirm, then it:
 

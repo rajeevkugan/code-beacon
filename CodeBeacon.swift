@@ -3515,7 +3515,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.7"
+let appVersion = "0.7.1"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -3588,12 +3588,25 @@ final class Updater: ObservableObject {
                         self.assetBytes = (a["size"] as? Int) ?? 0
                     }
                     if manual { self.dismissed = ""; self.say?("Version \(v) is available. See the banner at the top.") }
+                    else { self.announce(v) }
                 } else {
                     self.latest = nil
                     if manual { self.say?("✅ You're up to date (version \(self.current)).") }
                 }
             }
         }.resume()
+    }
+
+    /// One macOS notification per new version. (The app has no bundle, so it is posted through AppleScript.)
+    func announce(_ v: String) {
+        let d = UserDefaults.standard
+        guard d.string(forKey: "notifiedUpdate") != v, dismissed != v,
+              v.range(of: "^[0-9]+(\\.[0-9]+)*$", options: .regularExpression) != nil else { return }   // only a plain version number goes into the script
+        d.set(v, forKey: "notifiedUpdate")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "display notification \"Version \(v) is ready. Open Code Beacon and press Update now.\" with title \"Code Beacon\" subtitle \"Update available\""]
+        try? p.run()
     }
 
     func dismiss() {
@@ -4289,10 +4302,23 @@ struct PurgeView: View {
     }
 }
 
+/// The text beside the menu bar icon: running and needs-you counts, plus an orange dot while an update is waiting.
+func statusTitle(_ running: Int, _ need: Int, update: Bool) -> NSAttributedString {
+    let counts = [running > 0 ? "\(running)" : nil, need > 0 ? "\(need)!" : nil].compactMap { $0 }.joined(separator: " · ")
+    let font = NSFont.menuBarFont(ofSize: 0)
+    let out = NSMutableAttributedString(string: counts.isEmpty ? "" : " " + counts, attributes: [.font: font])
+    if update { out.append(NSAttributedString(string: " ●", attributes: [.font: NSFont.systemFont(ofSize: 9), .foregroundColor: NSColor.systemOrange, .baselineOffset: 2])) }
+    return out
+}
+
 // MARK: - What's new (shown once after an update)
 
 /// Newest first. Add an entry here with every release; keep it the same as the README's "What's new".
 let releaseNotes: [(version: String, items: [(symbol: String, title: String, text: String)])] = [
+    ("0.7.1", [
+        ("bell.badge", "You'll know when there's an update", "One macOS notification for each new version. It shows up as Script Editor."),
+        ("circle.fill", "A dot in the menu bar", "An orange dot stays beside the icon until you update, with Update at the top of the menu."),
+    ]),
     ("0.7", [
         ("arrow.down.right.and.arrow.up.left", "Compact without losing the thread", "A button on each chat saves a handoff file, has Claude complete it, then compacts. You press Enter."),
         ("gauge.with.dots.needle.67percent", "Auto-compact at 600k or 1M", "Choose it from the gear menu."),
@@ -4543,8 +4569,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func layout() {
         let nw = store.chats.filter { $0.status == .working }.count, na = store.chats.filter { $0.status == .action }.count
-        item?.button?.title = nw + na == 0 ? "" : " " + [nw > 0 ? "\(nw)" : nil, na > 0 ? "\(na)!" : nil].compactMap { $0 }.joined(separator: " · ")
-        item?.button?.toolTip = "\(nw) running · \(na) need you"
+        item?.button?.attributedTitle = statusTitle(nw, na, update: updater.latest != nil)
+        item?.button?.toolTip = "\(nw) running · \(na) need you" + (updater.latest.map { " · version \($0) is available" } ?? "")
         refreshTile(nw, na)
         guard Date() >= animUntil else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) { [weak self] in self?.layout() }; return }
         if lastDock != prefs.dock {
@@ -4730,6 +4756,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func buildMenu() -> NSMenu {
         let menu = NSMenu()
+        if let v = updater.latest {
+            menu.addItem(blockItem("● Update to \(v)…") { [weak self] in self?.updater.updateNow() })
+            menu.addItem(.separator())
+        }
         if !prefs.isPop { menu.addItem(withTitle: "Shrink / Expand", action: #selector(toggleCollapse), keyEquivalent: "").target = self }
         let pos = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
         pos.submenu = positionMenu()

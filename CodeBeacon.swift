@@ -17,6 +17,8 @@ struct Stats {
     var model = ""
     var topTools: [String] = []
     var open = false          // turn still in progress (no end marker yet)
+    var askID = ""            // which question is waiting, so "Mark done" clears only that one
+    var blocked = false       // Claude can't go on until you answer (not just an optional follow-up)
     var planDone = 0
     var planTotal = 0
     var planItems: [String] = []
@@ -43,6 +45,7 @@ struct Chat: Identifiable {
     var stats: Stats?
     let isNew: Bool
     var cwdFull = ""
+    var optional = false    // finished, with a question you may answer or wave off
     enum Status { case working, action, done }
 }
 
@@ -205,7 +208,9 @@ func analyze(path: String) -> Stats? {
         // the task is finished only when a <task-notification> naming that id arrives later
         var pendingBg: [String: Double] = [:]
         if let rx = try? NSRegularExpression(pattern: "running in background with ID: ([A-Za-z0-9_-]+)"),
-           let ix = try? NSRegularExpression(pattern: "<task-id>([A-Za-z0-9_-]+)</task-id>") {
+           let ix = try? NSRegularExpression(pattern: "<task-id>([A-Za-z0-9_-]+)</task-id>"),
+           // a task Claude stops itself sends no notification: TaskStop's own reply is the only record
+           let sx = try? NSRegularExpression(pattern: "^\\{\"message\":\"Successfully stopped task: ([A-Za-z0-9_-]+)") {
             func textOf(_ c: Any?) -> String {
                 if let t = c as? String { return t }
                 if let arr = c as? [[String: Any]] { return arr.map { textOf($0["content"] ?? $0["text"]) }.joined(separator: " ") }
@@ -223,6 +228,7 @@ func analyze(path: String) -> Stats? {
                     for b in arr where (b["type"] as? String) == "tool_result" {
                         // only the launch message itself: a file or log that merely quotes these words is not a task
                         for id in ids(rx, String(textOf(b["content"]).trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))) where textOf(b["content"]).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Command running in background") { pendingBg[id] = ts }
+                        for id in ids(sx, String(textOf(b["content"]).prefix(200))) { pendingBg[id] = nil }
                     }
                 }
                 let t = textOf(m["content"])
@@ -236,7 +242,7 @@ func analyze(path: String) -> Stats? {
         for u in uses.reversed() {
             if u.name.hasSuffix("wrap_up") {
                 if let ask = u.input["ask"] as? String, !ask.isEmpty {
-                    st.ask = ask
+                    st.ask = ask; st.askID = u.id; st.blocked = (u.input["blocked"] as? Bool) == true
                     st.actions = ((u.input["actions"] as? [[String: Any]]) ?? []).compactMap { ($0["label"] as? String) ?? ($0["action"] as? String) }
                 }
                 break
@@ -246,10 +252,10 @@ func analyze(path: String) -> Stats? {
             for u in uses.reversed() where !resolved.contains(u.id) {
                 if u.name == "AskUserQuestion" {
                     let q = ((u.input["questions"] as? [[String: Any]])?.first?["question"] as? String) ?? "Claude is asking you a question"
-                    st.ask = q; break
+                    st.ask = q; st.askID = u.id; st.blocked = true; break
                 }
-                if u.name == "ExitPlanMode" { st.ask = "Plan ready — waiting for your approval"; st.actions = ["Approve", "Revise"]; break }
-                if u.name.hasSuffix("start_session") { st.ask = "Waiting for you to start a new session"; break }
+                if u.name == "ExitPlanMode" { st.ask = "Plan ready — waiting for your approval"; st.askID = u.id; st.blocked = true; st.actions = ["Approve", "Revise"]; break }
+                if u.name.hasSuffix("start_session") { st.ask = "Waiting for you to start a new session"; st.askID = u.id; st.blocked = true; break }
             }
         }
         if planInTurn && !items.isEmpty { st.planItems = items; st.planTotal = items.count; st.planDone = min(done, items.count) }
@@ -354,6 +360,48 @@ func compactPrompt(_ path: String) -> String {
     "/compact Keep every decision, rule, open item, file path and command. The full handoff is saved at \(path) : read it before doing anything else."
 }
 
+/// How full a chat is: the size of its latest request, read from the end of its transcript. nil right after a compaction.
+func contextSize(_ path: String) -> (tokens: Int, model: String)? {
+    guard let h = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? h.close() }
+    let size = (try? h.seekToEnd()) ?? 0
+    try? h.seek(toOffset: size > 4_000_000 ? size - 4_000_000 : 0)
+    for l in ((try? h.readToEnd()) ?? Data()).split(separator: 10).reversed() {
+        guard let e = (try? JSONSerialization.jsonObject(with: Data(l))) as? [String: Any], (e["isSidechain"] as? Bool) != true else { continue }
+        if (e["subtype"] as? String) == "compact_boundary" { return nil }
+        guard (e["type"] as? String) == "assistant", let m = e["message"] as? [String: Any], let u = m["usage"] as? [String: Any] else { continue }
+        let n = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].reduce(0) { $0 + ((u[$1] as? Int) ?? 0) }
+        if n > 0 { return (n, (m["model"] as? String) ?? "") }
+    }
+    return nil
+}
+
+/// The auto-compact window one model uses, or nil when it is Claude's own "auto".
+func compactWindow(model: String, _ file: String = claudeSettingsPath) -> Int? {
+    guard let data = FileManager.default.contents(atPath: file), let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    let own = ((j["modelSettings"] as? [String: Any])?[model] as? [String: Any])?["autoCompactWindow"]
+    return (own ?? j["autoCompactWindow"]) as? Int
+}
+
+/// The first compaction written into a transcript after `offset` bytes.
+func compaction(in path: String, after offset: UInt64) -> (time: Date, auto: Bool)? {
+    guard let h = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? h.close() }
+    try? h.seek(toOffset: offset)
+    let key = Data("compact_boundary".utf8)
+    let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    for l in ((try? h.readToEnd()) ?? Data()).split(separator: 10) where l.range(of: key) != nil {
+        // only the real entry counts, not a message that merely mentions it
+        guard let e = (try? JSONSerialization.jsonObject(with: Data(l))) as? [String: Any], (e["subtype"] as? String) == "compact_boundary",
+              let t = (e["timestamp"] as? String).flatMap({ f.date(from: $0) }) else { continue }
+        return (t, ((e["compactMetadata"] as? [String: Any])?["trigger"] as? String) == "auto")
+    }
+    return nil
+}
+
+/// Room a handoff needs: writing one costs a few tens of thousands of tokens, and auto-compact starts a little under the window.
+let handoffHeadroom = 60_000
+
 /// Runs the two steps of a chat's Compact button and remembers which step each chat is on.
 final class Compactor: ObservableObject {
     static let shared = Compactor()
@@ -361,6 +409,14 @@ final class Compactor: ObservableObject {
         didSet { UserDefaults.standard.set(pending, forKey: "handoffs") }
     }
     @Published var ready: Set<String> = []
+    /// Chats that were compacted after their handoff was started, once the notes are complete.
+    @Published var compacted: [String: (notesFirst: Bool, auto: Bool)] = [:]
+    /// Per chat: the transcript's size when the handoff was started, and when its notes were completed.
+    private var marks: [String: [String: Double]] = (UserDefaults.standard.dictionary(forKey: "handoffMarks") as? [String: [String: Double]]) ?? [:] {
+        didSet { UserDefaults.standard.set(marks, forKey: "handoffMarks") }
+    }
+    private var found: [String: (time: Date, auto: Bool)] = [:]
+    private var scanned: [String: UInt64] = [:]
     var say: (String) -> Void = { _ in }
     private var askedAccess = false
     private init() {
@@ -374,15 +430,61 @@ final class Compactor: ObservableObject {
             guard let t = try? String(contentsOfFile: p, encoding: .utf8) else { gone.append(cli); continue }
             if !t.contains(handoffMarker) { r.insert(cli) }
         }
-        for g in gone { pending[g] = nil }
+        for g in gone { forget(g) }
         if r != ready { ready = r }
+        var done: [String: (notesFirst: Bool, auto: Bool)] = [:]
+        for (cli, p) in pending {
+            guard let offset = marks[cli]?["offset"] else { continue }
+            if r.contains(cli) && marks[cli]?["done"] == nil, let m = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date {
+                marks[cli]?["done"] = m.timeIntervalSince1970
+            }
+            if found[cli] == nil, let t = findTranscript(cli), let size = (try? FileManager.default.attributesOfItem(atPath: t))?[.size] as? UInt64, size != scanned[cli] {
+                scanned[cli] = size
+                found[cli] = compaction(in: t, after: UInt64(offset))
+            }
+            if r.contains(cli), let c = found[cli], let d = marks[cli]?["done"] { done[cli] = (d <= c.time.timeIntervalSince1970, c.auto) }
+        }
+        if done.keys.sorted() != compacted.keys.sorted() { compacted = done }
+    }
+
+    private func forget(_ cli: String) {
+        pending[cli] = nil; marks[cli] = nil; found[cli] = nil; scanned[cli] = nil; compacted[cli] = nil; ready.remove(cli)
+    }
+
+    /// Asks first when the chat is so full that auto-compact is likely to start while the handoff is written.
+    private func confirmRoom(_ c: Chat, _ transcript: String?) -> Bool {
+        guard let t = transcript, let now = contextSize(t), let window = compactWindow(model: now.model), now.tokens >= window - handoffHeadroom else { return true }
+        let a = NSAlert()
+        a.messageText = "This chat is nearly full"
+        a.informativeText = "“\(c.title)” is at about \(tok(now.tokens)) of its \(tok(window)) auto-compact window, so Claude may compact it on its own while writing the handoff.\n\nCode Beacon saves its own log of the chat first, and will tell you whether the notes were finished before any compaction."
+        a.addButton(withTitle: "Continue")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertFirstButtonReturn
     }
 
     func press(_ c: Chat) {
         refresh()
         if ready.contains(c.cli), let p = pending[c.cli] {
-            deliver(compactPrompt(p), to: c, what: "The /compact command") { [weak self] in self?.pending[c.cli] = nil; self?.ready.remove(c.cli) }
+            if let done = compacted[c.cli] {
+                let file = (p as NSString).lastPathComponent
+                if done.notesFirst {
+                    say("✅ “\(c.title)” was already compacted after the handoff was saved, so there is nothing more to run. If it loses track, ask it to read \(file).")
+                } else {
+                    say("⚠️ \(done.auto ? "Auto-compact ran" : "The chat was compacted") before the notes were finished, so they were written from a summary. Check them against the log in \(file).")
+                    NSWorkspace.shared.open(URL(fileURLWithPath: p))
+                }
+                forget(c.cli)
+                return
+            }
+            deliver(compactPrompt(p), to: c, what: "The /compact command") { [weak self] in self?.forget(c.cli) }
             return
+        }
+        let transcript = findTranscript(c.cli)
+        guard confirmRoom(c, transcript) else { return }
+        // asked again before Claude finished: keep watching from where the first ask started
+        if marks[c.cli] == nil || pending[c.cli] == nil, let t = transcript, let size = (try? FileManager.default.attributesOfItem(atPath: t))?[.size] as? UInt64 {
+            marks[c.cli] = ["offset": Double(size)]; found[c.cli] = nil; scanned[c.cli] = nil
         }
         say("Saving a handoff for “\(c.title)”…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -485,6 +587,17 @@ func compactWindowMenu() -> NSMenuItem {
 // MARK: - Smart context
 
 var smartContextHandler: ((Chat) -> Void)?
+var markDoneHandler: ((Chat) -> Void)?
+
+extension Chat {
+    var markedDone: Chat {
+        var c = Chat(id: id, cli: cli, title: title, cwd: cwd, status: .done, activity: activity, edge: edge, turns: turns,
+                     mode: mode, effort: effort, summary: summary, group: group, stats: stats, isNew: false)
+        c.cwdFull = cwdFull
+        return c
+    }
+}
+var storageHandler: ((Chat, @escaping () -> Void) -> Void)?
 
 func clip(_ s: String, _ n: Int) -> String {
     let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -555,7 +668,7 @@ func pct(_ s: String) -> String {
 
 final class Prefs: ObservableObject {
     /// 0 = free-floating window, -1 / 1 = left / right edge, 2 / -2 = bottom / top edge,
-    /// 3 = pops up over the Dock icon, 4 = drops down from the menu bar icon
+    /// 3 = pops up over the Dock icon, 4 = drops down from the menu bar icon, 5 = the notch island
     @Published var dock: Int { didSet { UserDefaults.standard.set(dock, forKey: "dockSide"); stay = false; hovering = false; syncRender(); onChange?() } }
     /// Floating: shrunk to a pill. Docked: auto-hides to a slim strip that flies out on hover.
     @Published var collapsed: Bool { didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed"); syncRender(); onChange?() } }
@@ -565,6 +678,11 @@ final class Prefs: ObservableObject {
     var keepOpen: (() -> Bool)?                  // true while the pointer is still on the panel or its trigger
     var showDockMenu: (() -> Void)?              // the "more places to dock" menu
     var isPop: Bool { dock == 3 || dock == 4 }
+    var isIsland: Bool { dock == 5 }
+    // what the island is drawing: set only once its window is big enough, so the shape grows from the screen's edge
+    @Published var shown = false
+    @Published var shownAlert: IslandAlert? = nil
+    @Published var alert: IslandAlert? = nil { didSet { if alert != oldValue { onChange?() } } }
     var isHoriz: Bool { dock == 2 || dock == -2 }
     /// Seconds the pointer must rest on a docked edge before it opens (0 = instantly). Set from the menu bar item.
     var openDelay: Double { UserDefaults.standard.double(forKey: "openDelay") }
@@ -585,7 +703,7 @@ final class Prefs: ObservableObject {
                 self?.hovering = false
             }
             hoverWork = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (isIsland ? 0.05 : 0.35), execute: w)
         }
     }
     @Published var collapsedIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "collapsedIDs") ?? []) {
@@ -602,8 +720,9 @@ final class Prefs: ObservableObject {
         dock = d.integer(forKey: "dockSide")
         collapsed = d.bool(forKey: "collapsed")
         rendSlim = collapsed
+        if dock == 5 { rendSlim = true }     // the island starts closed
     }
-    var slim: Bool { isPop ? !hovering : collapsed && (dock == 0 || !hovering) }
+    var slim: Bool { isPop || isIsland ? !hovering : collapsed && (dock == 0 || !hovering) }
 }
 
 // MARK: - Storage
@@ -1998,6 +2117,8 @@ final class Store: ObservableObject {
     @Published var kids: [String: [Entry]] = [:]
     @Published var loadingKids: Set<String> = []
     @Published var fin: [String: Finished] = [:]
+    @Published var focusDir: String? = nil                  // the folder a chat's Clear storage button jumped to
+    @Published var finishedBusy: [String: String] = [:]     // what "Clear media" is doing, per parent folder
     let projectsRoot = detectProjectsRoot()
     let sq = DispatchQueue(label: "scan", qos: .background)
     let kq = DispatchQueue(label: "kids", qos: .utility)
@@ -2018,6 +2139,14 @@ final class Store: ObservableObject {
             scannedAt = d.object(forKey: "stAt") as? Date
         }
         smartContextHandler = { [weak self] c in self?.smartContext(c) }
+        markDoneHandler = { [weak self] c in
+            guard let id = c.stats?.askID, !id.isEmpty else { return }
+            var all = UserDefaults.standard.dictionary(forKey: "doneAsks") ?? [:]
+            all[c.cli] = id; UserDefaults.standard.set(all, forKey: "doneAsks")
+            if let i = self?.chats.firstIndex(where: { $0.id == c.id }) { withAnimation { self?.chats[i] = c.markedDone } }
+            self?.load()
+        }
+        storageHandler = { [weak self] c, switchTab in self?.showStorage(c, switchTab: switchTab) }
         Compactor.shared.say = { [weak self] t in self?.say(t) }
         dirKB = (d.dictionary(forKey: "stDirKB") as? [String: Int]) ?? [:]
         chatDirs = readChatDirs().chats
@@ -2116,6 +2245,35 @@ final class Store: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in if self?.toast == t { self?.toast = "" } }
     }
 
+    /// Takes the Storage tab straight to the folder one chat works in (the biggest, if it used several).
+    func showStorage(_ c: Chat, switchTab: @escaping () -> Void) {
+        say("Finding the folder for “\(c.title)”…")
+        let known = chatDirs.filter { $0.cli == c.cli }.map { $0.cwd }, sizes = dirKB, root = projectsRoot
+        kq.async { [weak self] in
+            let own = c.cwdFull.hasPrefix(root + "/") ? String(c.cwdFull.dropFirst(root.count + 1).split(separator: "/").first ?? "") : ""
+            var dirs = Set(known)
+            dirs.formUnion(touchedTops(c.cli, root: root).filter { $0 != own }.map { root + "/" + $0 })
+            if !own.isEmpty { dirs.insert(c.cwdFull) }
+            dirs.remove(root)
+            let all = dirs.filter { FileManager.default.fileExists(atPath: $0) }.map { (path: $0, kb: sizes[$0] ?? duSize($0)) }.sorted { $0.kb > $1.kb }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let best = all.first else { self.say("“\(c.title)” has no folder of its own in your projects, so there is nothing to clear for it."); return }
+                for d in all {
+                    self.dirKB[d.path] = d.kb
+                    if !self.chatDirs.contains(where: { $0.cwd == d.path && $0.cli == c.cli }) {
+                        self.chatDirs.append(ChatDir(id: c.id + "|" + d.path, title: c.title, cwd: d.path, activity: c.activity, cli: c.cli))
+                    }
+                }
+                self.toast = ""
+                if all.count > 1 { self.say("Showing the biggest of \(all.count) folders this chat used. Also: " + all.dropFirst().prefix(3).map { ($0.path as NSString).lastPathComponent + " (" + sizeStr($0.kb) + ")" }.joined(separator: ", ")) }
+                self.loadKids(best.path, force: true)
+                self.focusDir = best.path
+                switchTab()
+            }
+        }
+    }
+
     /// Build a brief, copy it, and open a new Code session with it already typed in (not sent).
     func smartContext(_ c: Chat) {
         say("Building a brief for “\(c.title)”…")
@@ -2178,12 +2336,14 @@ final class Store: ObservableObject {
     /// Scripts, code and documents stay, so a project can be picked up again.
     func trashFinished(_ parent: String) {
         let items = (kids[parent] ?? []).filter { fin[$0.path]?.done == true && $0.path.hasPrefix(projectsRoot + "/") }
-        if items.isEmpty { return }
-        say("Looking through \(items.count) finished project\(items.count == 1 ? "" : "s")…")
+        if items.isEmpty || finishedBusy[parent] != nil { return }
+        finishedBusy[parent] = "Checking project 1 of \(items.count)…"
         kq.async { [weak self] in
             var finals: [String: Finals] = [:], sweeps: [String: MediaSweep] = [:]
             var safe: [SafeFile] = [], newest = Date.distantPast
-            for e in items { finals[e.path] = findFinals(e.path); sweeps[e.path] = sweepMedia(e.path, includeRaw: true); safe += safeFiles(e.path); newest = max(newest, lastChanged(e.path)) }
+            for (i, e) in items.enumerated() {
+                DispatchQueue.main.async { self?.finishedBusy[parent] = "Checking project \(i + 1) of \(items.count)…" }
+                finals[e.path] = findFinals(e.path); sweeps[e.path] = sweepMedia(e.path, includeRaw: true); safe += safeFiles(e.path); newest = max(newest, lastChanged(e.path)) }
             let active = Date().timeIntervalSince(newest) < 3 * 86400
             DispatchQueue.main.async { self?.confirmClearFinished(parent, items, finals, sweeps, safe, active) }
         }
@@ -2192,6 +2352,7 @@ final class Store: ObservableObject {
     func confirmClearFinished(_ parent: String, _ items0: [Entry], _ finals: [String: Finals], _ sweeps: [String: MediaSweep], _ safe: [SafeFile], _ active: Bool) {
         let items = items0.filter { (sweeps[$0.path]?.count ?? 0) > 0 }
         toast = ""
+        finishedBusy[parent] = nil
         if items.isEmpty { say("Nothing to clear: those projects have no videos, audio or images in them."); return }
         let withF = items.filter { !(finals[$0.path]?.isEmpty ?? true) }
         let without = items.filter { finals[$0.path]?.isEmpty ?? true }
@@ -2232,11 +2393,17 @@ final class Store: ObservableObject {
         whole.state = .off
         let warn = NSTextField(wrappingLabelWithString: "Warning: this moves the whole project folder to the Trash, including scripts, code, prompts and notes. You won't be able to pick the project up again unless you put it back from the Trash. A second confirmation follows.")
         warn.font = .systemFont(ofSize: 11); warn.textColor = .systemRed
-        warn.preferredMaxLayoutWidth = 350
-        let stack = NSStackView(views: freeAll > freeNoRaw ? [raw, whole, warn] : [whole, warn])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 6
-        stack.frame = NSRect(x: 0, y: 0, width: 360, height: freeAll > freeNoRaw ? 112 : 84)
-        a.accessoryView = stack
+        // a plain view with its own frame: NSAlert ignores the frame of a stack view and pins it to the window's edge
+        let width: CGFloat = 390, indent: CGFloat = 20
+        warn.preferredMaxLayoutWidth = width - indent
+        let warnH = ceil(warn.sizeThatFits(NSSize(width: width - indent, height: 1000)).height)
+        let showRaw = freeAll > freeNoRaw
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: warnH + (showRaw ? 58 : 32)))
+        warn.frame = NSRect(x: indent, y: 0, width: width - indent, height: warnH)
+        whole.frame = NSRect(x: 0, y: warnH + 6, width: width, height: 20)
+        raw.frame = NSRect(x: 0, y: warnH + 32, width: width, height: 20)
+        for v in showRaw ? [raw, whole, warn] : [whole, warn] { box.addSubview(v) }
+        a.accessoryView = box
         NSApp.activate(ignoringOtherApps: true)
         let r = a.runModal()
         let wholeProject = whole.state == .on
@@ -2257,7 +2424,7 @@ final class Store: ObservableObject {
             NSApp.activate(ignoringOtherApps: true)
             guard c.runModal() == .alertFirstButtonReturn else { return }
         }
-        say(wholeProject ? "Moving the projects to the Trash…" : "Clearing media…")
+        finishedBusy[parent] = wholeProject ? "Moving the projects to the Trash…" : "Clearing media…"
         kq.async { [weak self] in
             var freed = 0, done = 0, failed: [String] = []
             for e in targets {
@@ -2272,6 +2439,7 @@ final class Store: ObservableObject {
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.finishedBusy[parent] = nil
                 self.kids[parent] = nil; self.loadKids(parent, force: true); self.scanStorage()
                 var msg = wholeProject ? "✅ Moved \(done) whole project\(done == 1 ? "" : "s") (\(sizeStr(freed))) to the Trash, scripts and code included."
                                        : "✅ Cleared \(sizeStr(freed)) of media from \(done) project\(done == 1 ? "" : "s"). Scripts and code were kept. Everything is in the Trash."
@@ -2427,7 +2595,8 @@ final class Store: ObservableObject {
                 }
                 let status: Chat.Status
                 if let st = stats {
-                    if !st.ask.isEmpty && (st.open ? fileAge < 86400 : true) { status = .action }
+                    if !st.ask.isEmpty && (UserDefaults.standard.dictionary(forKey: "doneAsks")?[cli] as? String) == st.askID { status = .done }   // marked done by you
+                    else if !st.ask.isEmpty && (st.open ? fileAge < 86400 : true) { status = .action }
                     else if st.open && fileAge < 1800 { status = .working }
                     else if st.bg > 0 && nowMs - st.bgSinceMs < 3_600_000 { status = .working }
                     else { status = .done }
@@ -2435,13 +2604,14 @@ final class Store: ObservableObject {
                 else { status = .done }
                 let report = ((d["lastTurnReport"] as? String) ?? "").replacingOccurrences(of: "\u{23ce}", with: " ").replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "\n", with: " ")
                 let cwd = ((d["cwd"] as? String) ?? "").split(separator: "/").last.map(String.init) ?? ""
+                let optional = status == .action && stats?.open == false && stats?.blocked == false
                 out.append(Chat(id: (d["sessionId"] as? String) ?? f, cli: cli,
                                 title: (d["title"] as? String) ?? "Untitled", cwd: cwd, status: status,
                                 activity: act, edge: edge, turns: (d["completedTurns"] as? Int) ?? 0,
                                 mode: (d["permissionMode"] as? String) ?? "", effort: (d["effort"] as? String) ?? "",
                                 summary: String(report.trimmingCharacters(in: .whitespaces).prefix(170)),
                                 group: "", stats: stats, isNew: edge > focus + 1000,
-                                cwdFull: (d["cwd"] as? String) ?? ""))
+                                cwdFull: (d["cwd"] as? String) ?? "", optional: optional))
             }
             // running + action always; completed: the 10 most recently finished
             let live = out.filter { $0.status != .done }.sorted { $0.activity > $1.activity }
@@ -2500,6 +2670,9 @@ enum Tone {
     static let done = Color(nsColor: .systemGreen)     // finished
     static let info = Color(nsColor: .systemBlue)      // neutral / informational
     static func of(_ s: Chat.Status) -> Color { s == .working ? run : s == .action ? need : done }
+    static let ask = Color(nsColor: .systemPurple)     // finished, optional question
+    static let askText = adaptive(light: NSColor(srgbRed: 0.45, green: 0.18, blue: 0.66, alpha: 1), dark: .systemPurple)
+    static func of(_ c: Chat) -> Color { c.optional ? ask : of(c.status) }
 }
 
 extension Font {
@@ -2643,7 +2816,7 @@ struct Chip: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: symbol).font(.ui(9.5, .semibold))
-                Text(title).font(.ui(10.5, .medium))
+                if !title.isEmpty { Text(title).font(.ui(10.5, .medium)).lineLimit(1).fixedSize() }
             }
             .foregroundStyle(hover ? Color.primary : Color.secondary)
             .padding(.horizontal, 8).padding(.vertical, 3)
@@ -2681,6 +2854,7 @@ struct Segmented: View {
     @Binding var sel: Int
     var small = false
     var subs: [AnyView] = []                  // optional second line under each title
+    var inline = false                        // put that line beside the title instead, to save height
     @Namespace private var ns
     var body: some View {
         GlassGroup(spacing: 4) { HStack(spacing: 2) {
@@ -2697,7 +2871,8 @@ struct Segmented: View {
     /// One segment. The selected one carries the glass itself, so its label always draws on top of it.
     @ViewBuilder func segment(_ i: Int) -> some View {
         let on = sel == i
-        let label = VStack(spacing: 2) {
+        let stacking = inline ? AnyLayout(HStackLayout(spacing: 7)) : AnyLayout(VStackLayout(spacing: 2))
+        let label = stacking {
             HStack(spacing: 5) {
                 Image(systemName: items[i].symbol).font(.ui(small ? 10 : 11, .medium))
                 Text(items[i].title).font(.ui(small ? 11 : 12, on ? .semibold : .medium)).lineLimit(1)
@@ -2705,7 +2880,7 @@ struct Segmented: View {
             if i < subs.count { subs[i].font(.ui(10, .medium)).lineLimit(1).foregroundStyle(Color.secondary.opacity(on ? 1 : 0.85)) }
         }
         .foregroundStyle(on ? Color.primary : Color.secondary)
-        .frame(maxWidth: .infinity).padding(.vertical, small ? 4 : (i < subs.count ? 6 : 5))
+        .frame(maxWidth: .infinity).padding(.vertical, small ? 4 : (i < subs.count && !inline ? 6 : 5))
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         if #available(macOS 26.0, *) {
             if on { label.glassEffect(.regular.interactive(), in: shape).glassEffectID("seg", in: ns).contentShape(Rectangle()) }
@@ -2725,7 +2900,8 @@ struct Card: View {
     @ObservedObject var prefs: Prefs
     @ObservedObject var compactor = Compactor.shared
     @State private var hover = false
-    var tone: Color { Tone.of(chat.status) }
+    var tone: Color { Tone.of(chat) }
+    var toneText: Color { chat.optional ? Tone.askText : Tone.needText }
     var isCollapsed: Bool { chat.status == .done && prefs.collapsedIDs.contains(chat.id) }
     func open() { if let u = URL(string: "claude://claude.ai/epitaxy/\(chat.id)") { NSWorkspace.shared.open(u) } }
     func toggleCollapse() { if isCollapsed { prefs.collapsedIDs.remove(chat.id) } else { prefs.collapsedIDs.insert(chat.id) } }
@@ -2734,7 +2910,7 @@ struct Card: View {
         let nowMs = now.timeIntervalSince1970 * 1000
         let st = chat.stats
         let took = st.map { chat.status == .working ? (nowMs - $0.startMs) / 1000 : ($0.endMs - $0.startMs) / 1000 }
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 StatusDot(color: tone, pulse: chat.status == .working)
                 Text(chat.title).font(.ui(13, .semibold)).lineLimit(1)
@@ -2744,7 +2920,7 @@ struct Card: View {
             if !isCollapsed { details(st, nowMs, took) }
         }
         .padding(.horizontal, 12).padding(.vertical, isCollapsed ? 9 : 12)
-        .surface(hover: hover, tint: chat.status == .action ? Tone.need : nil)
+        .surface(hover: hover, tint: chat.status == .action ? tone : nil)
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onHover { hover = $0; if $0 { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
         .onTapGesture { open() }
@@ -2755,7 +2931,7 @@ struct Card: View {
         case .working:
             Text((chat.stats?.open ?? true) ? "Running" : "In background").font(.ui(11, .medium)).foregroundStyle(Tone.runText)
         case .action:
-            Text("Needs you").font(.ui(10.5, .semibold)).foregroundStyle(Tone.needText)
+            Text(chat.optional ? "Your call" : "Needs you").font(.ui(10.5, .semibold)).foregroundStyle(toneText)
                 .padding(.horizontal, 8).padding(.vertical, 2).background(Capsule().fill(tone.opacity(0.14)))
         case .done:
             HStack(spacing: 6) {
@@ -2770,22 +2946,25 @@ struct Card: View {
     }
 
     @ViewBuilder func details(_ st: Stats?, _ nowMs: Double, _ took: Double?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             if chat.status == .working { progress(st: st, nowMs: nowMs, took: took) }
             if chat.status == .action, let st = st, !st.ask.isEmpty { callout(st) }
             if let text = bodyText(st), !text.isEmpty {
                 Text(text).font(.ui(12))
                     .foregroundStyle(chat.status == .done ? Color.primary.opacity(0.9) : Color.secondary)
-                    .lineLimit(chat.status == .done ? 3 : 2).fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(chat.status == .done ? 3 : chat.status == .action ? 1 : 2).fixedSize(horizontal: false, vertical: true)
             }
             if let st = st { meta(st, took) }
             footer(st)
-        }.padding(.leading, 22)
+        }
     }
 
     func bodyText(_ st: Stats?) -> String? {
         if chat.status == .done && !chat.summary.isEmpty { return chat.summary }
         if let t = st?.prompt, t.hasPrefix("⚙") { return nil }       // a background-task notice is not a request
+        if let t = st?.prompt, t.hasPrefix("<scheduled-task name=\""), let name = t.dropFirst(22).split(separator: "\"").first {
+            return "Scheduled task: \(name)"
+        }
         return st?.prompt
     }
 
@@ -2794,36 +2973,39 @@ struct Card: View {
     }
 
     func callout(_ st: Stats) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "bell.badge.fill").font(.ui(11, .semibold)).foregroundStyle(Tone.need).padding(.top, 1)
-            VStack(alignment: .leading, spacing: 7) {
-                Text(st.ask).font(.ui(12, .medium)).foregroundStyle(Color.primary).lineLimit(4).fixedSize(horizontal: false, vertical: true)
-                if !st.actions.isEmpty {
-                    HStack(spacing: 5) {
-                        ForEach(st.actions.prefix(3), id: \.self) {
-                            Text($0).font(.ui(10.5, .semibold)).foregroundStyle(Tone.needText)
-                                .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Tone.need.opacity(0.13)))
-                        }
-                    }
-                }
+        let done = Chip(symbol: "checkmark", title: "Mark done", help: "Move this chat to Completed. It comes back if Claude asks something new.") { markDoneHandler?(chat) }
+        let answers = HStack(spacing: 5) {
+            ForEach(st.actions.prefix(3), id: \.self) {
+                Text($0).font(.ui(10.5, .semibold)).foregroundStyle(toneText).lineLimit(1).fixedSize()
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(tone.opacity(0.13)))
             }
         }
-        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.need.opacity(0.10)))
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(st.ask).font(.ui(12, .medium)).foregroundStyle(Color.primary).lineLimit(4).fixedSize(horizontal: false, vertical: true)
+            // the suggested answers and Mark done share a row whenever they fit
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) { answers; Spacer(minLength: 4); done }
+                VStack(alignment: .leading, spacing: 5) { answers; done }
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tone.opacity(0.10)))
     }
 
     func meta(_ st: Stats, _ took: Double?) -> some View {
         var second = ["\(st.tools) \(st.tools == 1 ? "tool" : "tools")"]
         if st.files > 0 { second.append("\(st.files) \(st.files == 1 ? "file" : "files")") }
         if st.ctx > 0 { second.append("context \(tok(st.ctx))") }
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 10) {
+        let numbers = HStack(spacing: 10) {
                 if let t = took { Stat(symbol: "clock", text: dur(t)) }
                 Stat(symbol: "arrow.up", text: tok(st.out))
                 Stat(symbol: "arrow.down", text: tok(st.fresh))
                 if st.cached > 0 { Stat(symbol: "bolt.fill", text: tok(st.cached)) }
-            }
-            Text(second.joined(separator: " · ")).font(.num(10.5)).foregroundStyle(Color.secondary).lineLimit(1)
+            }.fixedSize()
+        let work = Text(second.joined(separator: " · ")).font(.num(10.5)).foregroundStyle(Color.secondary).lineLimit(1)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { numbers; Spacer(minLength: 4); work.fixedSize() }
+            VStack(alignment: .leading, spacing: 3) { numbers; work }
         }
         .help("Time · output tokens · new input tokens · cached tokens" + (st.topTools.isEmpty ? "" : "\n" + st.topTools.joined(separator: " · ")))
     }
@@ -2831,16 +3013,28 @@ struct Card: View {
     func footer(_ st: Stats?) -> some View {
         let model = st.map { $0.model.isEmpty ? "" : " · " + shortModel($0.model) } ?? ""
         let ready = compactor.ready.contains(chat.cli)
+        let done = compactor.compacted[chat.cli]
+        let symbol = done.map { $0.notesFirst ? "checkmark.circle" : "exclamationmark.circle" } ?? (ready ? "checkmark.circle.fill" : "arrow.down.right.and.arrow.up.left")
+        let title = done.map { $0.notesFirst ? "Compacted" : "Check notes" } ?? (ready ? "Compact now" : "Compact")
+        let help = done.map { $0.notesFirst ? "This chat was already compacted after the handoff was saved. There is no need to run /compact."
+                                            : "This chat was compacted before the notes were finished. Press to open them and check." }
+            ?? (ready ? "The handoff is complete. Paste /compact into this chat, then press Enter."
+                      : "Save a handoff file and paste a prompt into this chat so Claude completes it. Then press this again to compact.")
         return VStack(alignment: .leading, spacing: 7) {
             Text("\(chat.cwd) · \(chat.turns) turns" + model).font(.ui(10.5)).foregroundStyle(Color.secondary).lineLimit(1)
                 .help([chat.effort, chat.mode].filter { !$0.isEmpty }.joined(separator: " · "))
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                Chip(symbol: ready ? "checkmark.circle.fill" : "arrow.down.right.and.arrow.up.left", title: ready ? "Compact now" : "Compact",
-                     help: ready ? "The handoff is complete. Paste /compact into this chat, then press Enter."
-                                 : "Save a handoff file and paste a prompt into this chat so Claude completes it. Then press this again to compact.") { compactor.press(chat) }
-                Chip(symbol: "sparkles", title: "Smart context", help: "Make a short brief of this chat and open a new session with it typed in") { smartContextHandler?(chat) }
-            }
+            // labels shorten when the row is narrow, so none ever wraps
+            ViewThatFits(in: .horizontal) {
+                ForEach([["Clear storage", "Smart context"], ["Clean up", "Smart context"], ["Clean up", "Context"], ["", "Context"]], id: \.self) { names in
+                    HStack(spacing: 5) {
+                        Chip(symbol: symbol, title: title, help: help) { compactor.press(chat) }
+                        Chip(symbol: "internaldrive", title: names[0], help: "Clear storage: go to this chat's folder in the Storage tab and choose what to remove. Nothing is deleted by this button.") {
+                            storageHandler?(chat) { prefs.tab = 1 }
+                        }
+                        Chip(symbol: "sparkles", title: names[1], help: "Smart context: make a short brief of this chat and open a new session with it typed in") { smartContextHandler?(chat) }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 
@@ -2897,6 +3091,7 @@ struct Section: View {
 
 struct StorageView: View {
     @ObservedObject var store: Store
+    var proxy: ScrollViewProxy? = nil
     @State private var open: String? = nil
     @State private var mode = 0
 
@@ -2916,6 +3111,16 @@ struct StorageView: View {
                 Text("+ \(store.storage.count - 25) smaller folders · \(sizeStr(rest))").font(.ui(11)).foregroundStyle(Color.secondary)
             }
         }
+        .onAppear { jump(store.focusDir) }
+        .onChange(of: store.focusDir) { jump($0) }
+    }
+
+    /// Opens a folder's row, scrolls to it and outlines it for a moment.
+    func jump(_ dir: String?) {
+        guard let dir = dir else { return }
+        mode = 0; open = dir
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { withAnimation { proxy?.scrollTo(dir, anchor: .top) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { if store.focusDir == dir { store.focusDir = nil } }
     }
 
     var summary: some View {
@@ -2978,6 +3183,8 @@ struct StorageView: View {
             if isOpen { expanded(e, title: title, chats: chats).padding(.top, 10) }
         }
         .padding(12).surface()
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Tone.info, lineWidth: store.focusDir == key ? 1.5 : 0))
+        .id(key)
     }
 
     @ViewBuilder func expanded(_ e: Entry, title: String?, chats: [String]) -> some View {
@@ -3003,14 +3210,21 @@ struct StorageView: View {
                 }
                 .foregroundStyle(Tone.infoText).frame(maxWidth: .infinity).padding(.vertical, 7).contentShape(Rectangle())
             }.buttonStyle(.plain).background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.info.opacity(0.14)))
-            if !doneKids.isEmpty {
+            if let busy = store.finishedBusy[e.path] {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(busy).font(.ui(11.5, .semibold))
+                }
+                .foregroundStyle(Tone.doneText).frame(maxWidth: .infinity).padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.done.opacity(0.14)))
+            } else if !doneKids.isEmpty {
                 Button { store.trashFinished(e.path) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill").font(.ui(11, .semibold))
                         Text("Clear media from \(doneKids.count) finished project\(doneKids.count == 1 ? "" : "s")").font(.ui(11.5, .semibold))
                     }
                     .foregroundStyle(Tone.doneText).frame(maxWidth: .infinity).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.done.opacity(0.14)))
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Tone.done.opacity(0.14))).contentShape(Rectangle())
                 }.buttonStyle(.plain).help("Nothing is running on these and they are idle. Videos, audio and images go to the Trash; scripts, code and documents stay.")
             }
             if store.loadingKids.contains(e.path) && store.kids[e.path] == nil {
@@ -3515,7 +3729,7 @@ struct PerfCard: View {
 
 // MARK: - Updates
 
-let appVersion = "0.8"
+let appVersion = "0.9"
 
 /// Runs a command and returns whether it succeeded plus what it printed.
 func runCmd(_ exe: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -3754,37 +3968,20 @@ struct Board: View {
     @ObservedObject var prefs: Prefs
     @ObservedObject var perf: Perf
     @ObservedObject var updater: Updater
-    var radius: CGFloat { prefs.rendSlim ? 22 : 18 }
+    @Environment(\.colorScheme) var colorScheme
+    var radius: CGFloat { prefs.isIsland ? (prefs.rendSlim ? 12 : 26) : (prefs.rendSlim ? 22 : 18) }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if prefs.isIsland { islandBody } else { classic }
+    }
+
+    var classic: some View {
         let working = store.chats.filter { $0.status == .working }
         let action = store.chats.filter { $0.status == .action }
         let completed = store.chats.filter { $0.status == .done }
-        Color.clear.overlay(alignment: prefs.dock == -1 ? .topTrailing : .topLeading) {
-            VStack(alignment: .leading, spacing: 12) {
-                header(working.count, action.count)
-                if perf.pinned && perf.show && !prefs.rendSlim {          // pinned: part of the panel, everything else moves down
-                    PerfCard(perf: perf).transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                updateBanner
-                toast
-                Segmented(items: [("bubble.left.and.bubble.right.fill", "Chats"), ("internaldrive.fill", "Storage")],
-                          sel: Binding(get: { prefs.tab }, set: { prefs.tab = $0 }),
-                          subs: [AnyView(Text("\(working.count + action.count) active · \(completed.count) done")),
-                                 AnyView(HStack(spacing: 3) {
-                                    Image(systemName: "sparkle").font(.system(size: 9, weight: .bold)).foregroundStyle(Color(red: 0.85, green: 0.47, blue: 0.34))
-                                    Text(store.totalKB > 0 ? sizeStr(store.totalKB) : "…")
-                                    Text("·")
-                                    Image(systemName: "internaldrive").font(.system(size: 9, weight: .medium))
-                                    Text(freeDiskGB().map { String(format: "%.0f GB free", $0) } ?? "—")
-                                 })])
-                ScrollView(showsIndicators: false) { content(working, action, completed).padding(.vertical, 6) }.id(prefs.tab).mask(fade)
-                HStack(spacing: 6) {
-                    CreditLink()
-                    Text("· v\(appVersion)").font(.ui(10.5, .medium)).foregroundStyle(Color.secondary)
-                }.frame(maxWidth: .infinity)
-            }
-            .padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 10).frame(width: 330)
+        return Color.clear.overlay(alignment: prefs.isIsland ? .top : prefs.dock == -1 ? .topTrailing : .topLeading) {
+            stack(working, action, completed)
+            .padding(.horizontal, 14).padding(.top, prefs.isIsland ? 0 : 16).padding(.bottom, 10).frame(width: prefs.isIsland ? Notch.openWidth : 330)
             .opacity(prefs.rendSlim ? 0 : 1).allowsHitTesting(!prefs.rendSlim)
             .animation(prefs.rendSlim ? .easeIn(duration: 0.2) : nil, value: prefs.rendSlim)
             .overlay(alignment: .topLeading) {
@@ -3797,8 +3994,11 @@ struct Board: View {
             .animation(.easeOut(duration: 0.2), value: perf.pinned)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) {
+            if prefs.rendSlim && prefs.isIsland { islandStrip(working.count, action).transition(.opacity) }
+        }
         .overlay(alignment: prefs.isHoriz ? .center : .topTrailing) {
-            if prefs.rendSlim && !prefs.isPop {
+            if prefs.rendSlim && !prefs.isPop && !prefs.isIsland {
                 Group { if prefs.isHoriz { stripH(working.count, action.count) } else { strip(working.count, action.count) } }
                     .movable(prefs.dock == 0, onClick: { prefs.collapsed = false })
                     .help(prefs.dock == 0 ? "Click to expand · drag to move" : "")
@@ -3808,6 +4008,38 @@ struct Board: View {
         .animation(.easeIn(duration: 0.2), value: prefs.rendSlim)
         .onHover { if prefs.dock != 0 { prefs.setHover($0) } }
         .background { backdrop }
+        .environment(\.colorScheme, prefs.isIsland ? .dark : colorScheme)
+    }
+
+    func stack(_ working: [Chat], _ action: [Chat], _ completed: [Chat]) -> some View {
+            VStack(alignment: .leading, spacing: prefs.isIsland ? 8 : 12) {
+                if prefs.isIsland { islandTop } else { header(working.count, action.count) }
+                if prefs.isIsland && Notch.showsStats { islandDash }
+                if perf.pinned && perf.show && !prefs.rendSlim {          // pinned: part of the panel, everything else moves down
+                    PerfCard(perf: perf).transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                updateBanner
+                toast
+                Segmented(items: [("bubble.left.and.bubble.right.fill", "Chats"), ("internaldrive.fill", "Storage")],
+                          sel: Binding(get: { prefs.tab }, set: { prefs.tab = $0 }),
+                          subs: [AnyView(Text("\(working.count + action.count) active · \(completed.count) done")),
+                                 AnyView(HStack(spacing: 3) {
+                                    Image(systemName: "sparkle").font(.system(size: 9, weight: .bold)).foregroundStyle(Color(red: 0.85, green: 0.47, blue: 0.34))
+                                    Text(store.totalKB > 0 ? sizeStr(store.totalKB) : "…")
+                                    if !(prefs.isIsland && Notch.showsStats) {
+                                        Text("·")
+                                        Image(systemName: "internaldrive").font(.system(size: 9, weight: .medium))
+                                        Text(freeDiskGB().map { String(format: "%.0f GB free", $0) } ?? "—")
+                                    }
+                                 })], inline: prefs.isIsland)
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) { content(working, action, completed, proxy).padding(.vertical, 6) }.id(prefs.tab).mask(fade)
+                }
+                HStack(spacing: 6) {
+                    CreditLink()
+                    Text("· v\(appVersion)").font(.ui(10.5, .medium)).foregroundStyle(Color.secondary)
+                }.frame(maxWidth: .infinity)
+            }
     }
 
     /// The panel itself is the floating functional layer, so it is the one big glass surface.
@@ -3817,7 +4049,9 @@ struct Board: View {
         let lb: CGFloat = prefs.dock == -1 ? -(radius + 6) : 0
         let bb: CGFloat = prefs.dock == 2 ? -(radius + 6) : 0           // bottom shelf: only the top corners show
         let ub: CGFloat = prefs.dock == -2 ? -(radius + 6) : 0          // top shelf: only the bottom corners show
-        if #available(macOS 26.0, *) {
+        if prefs.isIsland {          // solid black, square at the top, so it reads as part of the notch
+            UnevenRoundedRectangle(bottomLeadingRadius: radius, bottomTrailingRadius: radius, style: .continuous).fill(Color.black)
+        } else if #available(macOS 26.0, *) {
             Color.clear.glassEffect(.regular, in: shape).padding(.trailing, tb).padding(.leading, lb).padding(.bottom, bb).padding(.top, ub)
         } else {
             shape.fill(.regularMaterial)
@@ -3941,9 +4175,9 @@ struct Board: View {
         }
     }
 
-    @ViewBuilder func content(_ working: [Chat], _ action: [Chat], _ completed: [Chat]) -> some View {
+    @ViewBuilder func content(_ working: [Chat], _ action: [Chat], _ completed: [Chat], _ proxy: ScrollViewProxy) -> some View {
         if prefs.tab == 1 {
-            StorageView(store: store)
+            StorageView(store: store, proxy: proxy)
         } else {
             VStack(alignment: .leading, spacing: 18) {
                 if working.isEmpty && action.isEmpty {
@@ -3967,7 +4201,7 @@ struct Board: View {
             Capsule().fill(Color.primary.opacity(0.14)).frame(width: 14, height: 1).padding(.vertical, 14)
             VStack(spacing: 8) {
                 ForEach(Array(store.chats.prefix(24))) { c in
-                    Circle().fill(c.status == .done ? Tone.done.opacity(c.isNew ? 1 : 0.4) : Tone.of(c.status)).frame(width: 8, height: 8)
+                    Circle().fill(c.status == .done ? Tone.done.opacity(c.isNew ? 1 : 0.4) : Tone.of(c)).frame(width: 8, height: 8)
                 }
             }
             Spacer()
@@ -3988,7 +4222,7 @@ struct Board: View {
             Capsule().fill(Color.primary.opacity(0.14)).frame(width: 1, height: 14)
             HStack(spacing: 5) {
                 ForEach(Array(store.chats.prefix(12))) { c in
-                    Circle().fill(c.status == .done ? Tone.done.opacity(c.isNew ? 1 : 0.4) : Tone.of(c.status)).frame(width: 8, height: 8)
+                    Circle().fill(c.status == .done ? Tone.done.opacity(c.isNew ? 1 : 0.4) : Tone.of(c)).frame(width: 8, height: 8)
                 }
             }
         }.padding(.horizontal, 14).frame(height: 34)
@@ -3999,6 +4233,209 @@ struct Board: View {
             Text("\(n)").font(.num(15, .semibold)).foregroundStyle(n == 0 ? Color.secondary : color)
             Image(systemName: symbol).font(.ui(9, .semibold)).foregroundStyle(n == 0 ? Color.secondary.opacity(0.6) : color)
         }
+    }
+}
+
+// MARK: - Notch island
+
+/// Where the notch is. A screen without one gets a small pill of the same height in the same spot.
+enum Notch {
+    static var screen: NSScreen { NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.screens[0] }
+    static var width: CGFloat {
+        let s = screen
+        if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea { return s.frame.width - l.width - r.width }
+        return 150
+    }
+    static var height: CGFloat {
+        let s = screen
+        return s.safeAreaInsets.top > 0 ? s.safeAreaInsets.top : max(24, s.frame.maxY - s.visibleFrame.maxY)
+    }
+    /// CPU, memory and free disk as a small dashboard in the open island (on unless turned off in the menu).
+    static var showsStats: Bool { UserDefaults.standard.object(forKey: "notchStats") as? Bool ?? true }
+    static let wing: CGFloat = 46          // how far the resting island reaches either side of the notch
+    static let openWidth: CGFloat = 460
+    static let restShoulder: CGFloat = 7, openShoulder: CGFloat = 18
+    static let margin: CGFloat = 34          // room around the open island for its shadow and the spring's overshoot
+    static var openHeight: CGFloat {
+        let saved = CGFloat(UserDefaults.standard.double(forKey: "fullHeight"))
+        return min(max(saved > 0 ? saved : 620, 460), screen.visibleFrame.height - 24)
+    }
+    /// The black shape's size in each state, shoulders included.
+    static func size(open: Bool, alert: Bool) -> CGSize {
+        if open { return CGSize(width: openWidth + 2 * openShoulder, height: openHeight) }
+        if alert { return CGSize(width: max(360, width + 2 * wing) + 2 * restShoulder, height: height + 28) }
+        return CGSize(width: width + 2 * wing + 2 * restShoulder, height: height)
+    }
+    /// Where that shape sits on the screen.
+    static func rect(open: Bool, alert: Bool) -> NSRect {
+        let f = screen.frame, z = size(open: open, alert: alert)
+        return NSRect(x: f.midX - z.width / 2, y: f.maxY - z.height, width: z.width, height: z.height)
+    }
+}
+
+/// The island's outline: shoulders that flare into the top of the screen, rounded at the bottom. Both radii animate.
+struct NotchShape: Shape {
+    var shoulder: CGFloat
+    var corner: CGFloat
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(shoulder, corner) }
+        set { shoulder = newValue.first; corner = newValue.second }
+    }
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let s = min(shoulder, r.width / 4), c = max(0, min(corner, r.height - s, r.width / 2 - s))
+        p.move(to: CGPoint(x: r.minX, y: r.minY))
+        p.addQuadCurve(to: CGPoint(x: r.minX + s, y: r.minY + s), control: CGPoint(x: r.minX + s, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + s, y: r.maxY - c))
+        p.addQuadCurve(to: CGPoint(x: r.minX + s + c, y: r.maxY), control: CGPoint(x: r.minX + s, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - s - c, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.maxX - s, y: r.maxY - c), control: CGPoint(x: r.maxX - s, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - s, y: r.minY + s))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY), control: CGPoint(x: r.maxX - s, y: r.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+extension Board {
+    var islandBody: some View {
+        let working = store.chats.filter { $0.status == .working }
+        let action = store.chats.filter { $0.status == .action }
+        let completed = store.chats.filter { $0.status == .done }
+        let open = prefs.shown
+        let size = Notch.size(open: open, alert: prefs.shownAlert != nil)
+        let shape = NotchShape(shoulder: open ? Notch.openShoulder : Notch.restShoulder, corner: open ? 30 : 12)
+        // the colour that says, at a glance, what is going on
+        let glow: Color? = action.contains { !$0.optional } ? Tone.need : !action.isEmpty ? Tone.ask : !working.isEmpty ? Tone.run : nil
+        let motion: Animation = open ? .spring(response: 0.44, dampingFraction: 0.76) : .spring(response: 0.24, dampingFraction: 0.94)
+
+        return ZStack(alignment: .top) {
+            stack(working, action, completed)
+                .padding(.horizontal, 14).padding(.bottom, 10)
+                .frame(width: Notch.openWidth, height: Notch.openHeight, alignment: .top)
+                .overlay(alignment: .top) {
+                    if perf.show && !perf.pinned && open {
+                        PerfCard(perf: perf).padding(.horizontal, 14).padding(.top, Notch.height + 8)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+                    }
+                }
+                .opacity(open ? 1 : 0)
+                .blur(radius: open ? 0 : 10)
+                .scaleEffect(open ? 1 : 0.92, anchor: .top)
+                .offset(y: open ? 0 : -10)
+                .allowsHitTesting(open)
+                .animation(open ? .easeOut(duration: 0.28).delay(0.07) : .easeIn(duration: 0.07), value: open)
+            islandStrip(working.count, action)
+                .opacity(open ? 0 : 1).allowsHitTesting(!open)
+                .animation(open ? .easeOut(duration: 0.08) : .easeIn(duration: 0.14).delay(0.08), value: open)
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
+        .clipShape(shape)
+        .background(
+            shape.fill(Color.black)
+                .shadow(color: (glow ?? .black).opacity(open ? 0.28 : glow == nil ? 0 : 0.85), radius: open ? 22 : 6, y: open ? 8 : 1)
+                .shadow(color: .black.opacity(open ? 0.45 : 0), radius: 16, y: 10)
+        )
+        .contentShape(shape)
+        .onHover { prefs.setHover($0) }
+        .animation(motion, value: size)
+        .animation(.easeInOut(duration: 0.3), value: glow)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .animation(.easeOut(duration: 0.16), value: perf.show)
+        .animation(.easeOut(duration: 0.2), value: perf.pinned)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+/// A chat that just finished or started waiting on you: the island opens a little to say so.
+struct IslandAlert: Equatable {
+    let title: String
+    let text: String
+    let color: Color
+}
+
+extension Board {
+    /// The resting island: running on the left of the notch, waiting on you on the right.
+    func islandStrip(_ w: Int, _ action: [Chat]) -> some View {
+        let tint: Color = action.contains { !$0.optional } ? Tone.need : Tone.ask
+        let running = HStack(spacing: 3) {
+            Image(systemName: "bolt.fill").font(.ui(10, .semibold))
+            Text("\(w)").font(.num(12, .semibold)).contentTransition(.numericText()).animation(.spring(response: 0.3, dampingFraction: 0.7), value: w)
+        }.foregroundStyle(w == 0 ? Color.white.opacity(0.35) : Tone.run)
+        let waiting = HStack(spacing: 3) {
+            Image(systemName: "bell.fill").font(.ui(10, .semibold))
+            Text("\(action.count)").font(.num(12, .semibold)).contentTransition(.numericText()).animation(.spring(response: 0.3, dampingFraction: 0.7), value: action.count)
+        }.foregroundStyle(action.isEmpty ? Color.white.opacity(0.35) : tint)
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                running.frame(width: Notch.wing)
+                Spacer(minLength: Notch.width)
+                waiting.frame(width: Notch.wing)
+            }
+            .frame(width: Notch.width + 2 * Notch.wing, height: Notch.height)
+            if let a = prefs.shownAlert {
+                HStack(spacing: 6) {
+                    Circle().fill(a.color).frame(width: 7, height: 7)
+                    Text(a.title).font(.ui(11.5, .semibold)).foregroundStyle(Color.white).lineLimit(1)
+                    Text(a.text).font(.ui(11.5, .medium)).foregroundStyle(a.color).lineLimit(1).fixedSize()
+                }
+                .padding(.horizontal, 14).frame(height: 28)
+            }
+        }
+    }
+
+    /// The mini dashboard above the chats: three tiles, each a number and a thin meter.
+    var islandDash: some View {
+        let free = freeDiskGB()
+        let size = (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeTotalCapacityKey]))?.volumeTotalCapacity
+        let share = free.flatMap { f in size.map { min(1, f / (Double($0) / 1e9)) } } ?? 0
+        return HStack(spacing: 8) {
+            dashTile("cpu", "CPU", "\(Int((perf.cpu * 100).rounded()))%", perf.cpu,
+                     perf.cpu > 0.92 ? Tone.need : perf.cpu > 0.7 ? Tone.run : Tone.done)
+            dashTile("memorychip", "RAM", "\(Int((perf.memFrac * 100).rounded()))%", perf.memFrac,
+                     perf.pressure >= 4 ? Tone.need : perf.pressure >= 2 || perf.memFrac > 0.92 ? Tone.run : Tone.done)
+            dashTile("internaldrive", "Free", free.map { $0 >= 1000 ? String(format: "%.1f TB", $0 / 1000) : String(format: "%.0f GB", $0) } ?? "—", share,
+                     (free ?? 100) < 20 ? Tone.need : (free ?? 100) < 50 ? Tone.run : Tone.done)
+        }
+    }
+
+    func dashTile(_ symbol: String, _ label: String, _ value: String, _ level: Double, _ color: Color) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.ui(9.5, .semibold)).foregroundStyle(Color.secondary)
+            Text(label).font(.ui(10.5, .medium)).foregroundStyle(Color.secondary)
+            Capsule().fill(Color.white.opacity(0.10)).frame(height: 3)
+                .overlay(alignment: .leading) {
+                    GeometryReader { g in
+                        Capsule().fill(color).frame(width: max(3, g.size.width * CGFloat(min(max(level, 0), 1))))
+                    }
+                }
+                .animation(.easeOut(duration: 0.4), value: level)
+            Text(value).font(.num(11.5, .semibold)).fixedSize().contentTransition(.numericText()).animation(.easeOut(duration: 0.25), value: value)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 9).frame(height: 24).frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
+    }
+
+    /// The top row of the open island: it flanks the notch.
+    var islandTop: some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 7) {
+                if let ic = TileView.icon { Image(nsImage: ic).resizable().interpolation(.high).frame(width: 20, height: 20) }
+                Text("Code Beacon").font(.ui(12.5, .semibold)).lineLimit(1)
+                Spacer(minLength: 0)
+            }.frame(maxWidth: .infinity)
+            Spacer().frame(width: Notch.width + 8)
+            HStack(spacing: 4) {
+                Spacer(minLength: 0)
+                IconButton(symbol: "speedometer", help: "Hover for live CPU, memory and more. Click to keep it open.", dot: perf.health,
+                           onHover: { perf.hover(icon: $0) }) { perf.togglePin() }
+                IconButton(symbol: prefs.stay ? "pin.fill" : "pin", help: prefs.stay ? "Pinned open. Click to let it close again." : "Keep the island open",
+                           on: prefs.stay) { prefs.stay.toggle() }
+                IconButton(symbol: "gearshape", help: "Options: float, dock to an edge, the Dock icon or the menu bar") { prefs.showDockMenu?() }
+            }.frame(maxWidth: .infinity)
+        }
+        .frame(height: Notch.height)
     }
 }
 
@@ -4315,6 +4752,14 @@ func statusTitle(_ running: Int, _ need: Int, update: Bool) -> NSAttributedStrin
 
 /// Newest first. Add an entry here with every release; keep it the same as the README's "What's new".
 let releaseNotes: [(version: String, items: [(symbol: String, title: String, text: String)])] = [
+    ("0.9", [
+        ("rectangle.topthird.inset.filled", "Notch island", "Code Beacon can live in the notch. Hover to open it, move away and it closes. Pick it under Position."),
+        ("gauge.with.dots.needle.50percent", "Your Mac at a glance", "The open island shows CPU, memory and free disk space along the top."),
+        ("checkmark.circle", "Your call", "Optional questions turn purple, with a Mark done button."),
+        ("internaldrive", "Clear storage from a chat", "Jumps to that chat's folder in Storage. Nothing is deleted by the button."),
+        ("rectangle.compress.vertical", "Tidier cards", "Less empty space, so more of your chats fit."),
+        ("wrench.and.screwdriver", "Fixed", "Compact no longer compacts before the handoff is written, and stopped tasks no longer show as running."),
+    ]),
     ("0.8", [
         ("cylinder.split.1x2", "Supabase Connections", "One named connection per project, all signed in at once. Find it in the gear menu."),
         ("bubble.left.and.text.bubble.right", "Pick a chat for each connection", "The chat opens with a line telling it which connection to use. You press Enter."),
@@ -4845,6 +5290,8 @@ final class TileView: NSView {
 
 final class Panel: NSPanel {
     override var canBecomeKey: Bool { false }
+    // the notch island sits over the menu bar; every other position stays clear of it
+    override func constrainFrameRect(_ r: NSRect, to screen: NSScreen?) -> NSRect { level == .statusBar ? r : super.constrainFrameRect(r, to: screen) }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -4858,6 +5305,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var fullHeight: CGFloat = 620
     var animUntil = Date.distantPast
     var lastDock = 0
+    var lastStatus: [String: Chat.Status] = [:]
+    var islandWasOpen = false
+    var shrinkWork: DispatchWorkItem?
+    var leaveTimer: Timer?                       // runs only while the island is open
+    var pointerWasInside = false
+
+    func watchForLeaving(_ open: Bool) {
+        if !open { leaveTimer?.invalidate(); leaveTimer = nil; pointerWasInside = false; return }
+        if leaveTimer != nil { return }
+        leaveTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
+            guard let self = self, self.prefs.isIsland, self.prefs.hovering else { return }
+            if self.pointerOnPanelOrTrigger() { self.pointerWasInside = true; return }
+            // opened from a menu with the pointer elsewhere, pinned, or mid-drag: leave it open
+            guard self.pointerWasInside, !self.prefs.stay, NSEvent.pressedMouseButtons == 0 else { return }
+            self.prefs.hoverWork?.cancel(); self.prefs.hovering = false
+        }
+    }
+    var shrinkTarget = NSRect.zero
     var popShown = false, hidingPop = false, overTrigger = false
     var lastTile = (-1, -1)
     var axAsked = false
@@ -4895,6 +5360,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let modeChanged = lastDock != prefs.dock
         lastDock = prefs.dock
+        panel.level = prefs.isIsland ? .statusBar : .floating
+        if !prefs.isIsland { watchForLeaving(false); shrinkWork?.cancel(); shrinkTarget = .zero; if prefs.shown { prefs.shown = false }; islandWasOpen = false }
+        panel.appearance = prefs.isIsland ? NSAppearance(named: .darkAqua) : nil
+        panel.hasShadow = !prefs.isIsland          // the island draws its own
+        watchForNews()
         if prefs.dock != 0 { layoutDocked(); return }
         panel.styleMask.insert(.resizable)
         panel.isMovableByWindowBackground = true
@@ -4983,6 +5453,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// In island mode, a chat that finishes or starts waiting on you is announced for a few seconds.
+    func watchForNews() {
+        var now: [String: Chat.Status] = [:]
+        for c in store.chats { now[c.id] = c.status }
+        defer { if !now.isEmpty { lastStatus = now } }
+        guard prefs.isIsland, !lastStatus.isEmpty,
+              let c = store.chats.first(where: { lastStatus[$0.id] == .working && $0.status != .working }) else { return }
+        let news = IslandAlert(title: String(c.title.prefix(28)),
+                               text: c.status == .done ? "Done" : c.optional ? "Your call" : "Needs you",
+                               color: c.status == .done ? Tone.done : Tone.of(c))
+        DispatchQueue.main.async { [weak self] in
+            self?.prefs.alert = news
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { if self?.prefs.alert == news { self?.prefs.alert = nil } }
+        }
+    }
+
+    /// The island's window never animates (SwiftUI draws the motion): it only has to be big enough.
+    func layoutIsland() {
+        let open = !prefs.slim
+        var target = Notch.rect(open: open, alert: prefs.alert != nil)
+        let pad = open ? Notch.margin : 10
+        target = NSRect(x: target.minX - pad, y: target.minY - pad, width: target.width + 2 * pad, height: target.height + pad)
+        panel.styleMask.remove(.resizable)
+        panel.isMovableByWindowBackground = false
+        panel.minSize = NSSize(width: 1, height: 1); panel.maxSize = NSSize(width: 10000, height: 10000)
+        if open && !islandWasOpen { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+        islandWasOpen = open
+        watchForLeaving(open)
+        let f = panel.frame
+        let news = prefs.alert
+        let draw = { [weak self] in
+            guard let p = self?.prefs else { return }
+            if p.shown != open { p.shown = open }
+            if p.shownAlert != news { p.shownAlert = news }
+        }
+        if target.width >= f.width - 0.5 && target.height >= f.height - 0.5 {
+            shrinkWork?.cancel(); shrinkWork = nil; shrinkTarget = .zero
+            if f != target { panel.setFrame(target, display: true, animate: false) }
+            DispatchQueue.main.async(execute: draw)          // one turn later, with the window already in place
+        } else {
+            draw()                                           // closing: the shape moves first, the window follows
+            if shrinkTarget == target { return }
+            shrinkWork?.cancel(); shrinkTarget = target
+            let w = DispatchWorkItem { [weak self] in
+                guard let self = self, self.prefs.isIsland else { return }
+                self.panel.setFrame(target, display: true, animate: false); self.shrinkTarget = .zero
+            }
+            shrinkWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: w)
+        }
+    }
+
     /// Docked to a screen edge. Left/right: full height with a small inset. Bottom/top: a shelf, a small pill that rises into the full panel.
     func layoutDocked() {
         if prefs.isPop { layoutPop(); return }
@@ -4991,6 +5513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let vf = visible
         let full = !prefs.slim
         let target: NSRect
+        if prefs.isIsland { layoutIsland(); return }
         if prefs.isHoriz {
             let w: CGFloat = full ? 330 : CGFloat(96 + 13 * min(max(store.chats.count, 3), 12))
             let h: CGFloat = full ? min(max(fullHeight, 460), vf.height - 24) : 34
@@ -5067,6 +5590,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(.separator())
         m.addItem(blockItem("Pops up from the Dock icon", on: d == 3) { [weak self] in self?.setDock(3) })
         m.addItem(blockItem("Drops down from the menu bar", on: d == 4) { [weak self] in self?.setDock(4) })
+        m.addItem(blockItem("Notch island", on: d == 5) { [weak self] in self?.setDock(5) })
         return m
     }
 
@@ -5076,11 +5600,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(blockItem("● Update to \(v)…") { [weak self] in self?.updater.updateNow() })
             menu.addItem(.separator())
         }
-        if !prefs.isPop { menu.addItem(withTitle: "Shrink / Expand", action: #selector(toggleCollapse), keyEquivalent: "").target = self }
+        if !prefs.isPop && !prefs.isIsland { menu.addItem(withTitle: "Shrink / Expand", action: #selector(toggleCollapse), keyEquivalent: "").target = self }
         let pos = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
         pos.submenu = positionMenu()
         menu.addItem(pos)
         menu.addItem(compactWindowMenu())
+        if prefs.isIsland {
+            menu.addItem(blockItem("CPU, memory and disk dashboard", on: Notch.showsStats) { [weak self] in
+                UserDefaults.standard.set(!Notch.showsStats, forKey: "notchStats")
+                self?.prefs.objectWillChange.send(); self?.layout()
+            })
+        }
         menu.addItem(blockItem("Supabase Connections…") { ConnectionsController.shared.show() })
         menu.addItem(blockItem("Show in the Dock", on: ud.bool(forKey: "showDockIcon") || prefs.dock == 3, enabled: prefs.dock != 3) { [weak self] in
             guard let self = self else { return }
@@ -5192,6 +5722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func pointerOnPanelOrTrigger() -> Bool {
         let m = NSEvent.mouseLocation
+        if prefs.isIsland { return Notch.rect(open: !prefs.slim, alert: prefs.alert != nil).insetBy(dx: -6, dy: -6).contains(m) }
         if panel.isVisible && panel.frame.insetBy(dx: -6, dy: -6).contains(m) { return true }
         if prefs.isPop, let r = triggerRect() { return r.insetBy(dx: -3, dy: -3).contains(m) }
         return false

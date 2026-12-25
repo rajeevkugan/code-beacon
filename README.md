@@ -7,14 +7,24 @@ Created by [@rajeevkugan](https://www.instagram.com/rajeevkugan/)
 
 ## What's new
 
+### 0.9 · December 25, 2026
+- **Notch island** (Position menu): Code Beacon sits in the notch, opens when you hover and closes as soon as you move
+  away.
+- A small CPU, memory and free disk dashboard along the top of the open island.
+- **Your call**: optional questions show in purple with a **Mark done** button.
+- **Clear storage** button on a chat jumps to that chat's folder in the Storage tab. It deletes nothing by itself.
+- Tidier cards and tabs, so more chats fit.
+- Fixed: Compact no longer compacts before the handoff is written, and a stopped background task no longer shows as
+  running.
+
+<details>
+<summary>Earlier versions</summary>
+
 ### 0.8 · December 8, 2026
 - **Supabase Connections** window (gear or menu bar menu): one named connection per project or organization, all signed
   in at once, so you no longer disconnect and reconnect.
 - Pick a chat for each connection; it opens with a line telling it which one to use.
 - New connections are read-only until you allow writing.
-
-<details>
-<summary>Earlier versions</summary>
 
 ### 0.7.1 · December 8, 2026
 - A new version now sends one macOS notification (it appears as Script Editor), puts an orange dot beside the menu bar
@@ -77,6 +87,10 @@ Full notes for each version are on the [Releases](../../releases) page.
 - 🧠 **Smart context** on a card builds a short brief of that whole chat, copies it, and opens a new Code session with
   the brief already typed in (not sent). Pick a different model, press Enter, and it carries on with far fewer tokens
   than dragging the full history along.
+
+- 🟣 **Your call**: when the question is optional, the card turns purple. **Mark done** moves it to completed, and it
+  comes back if Claude asks something new.
+- **Clear storage** on a card opens the Storage tab at that chat's folder, where you choose what to remove.
 
 - 🗜️ **Compact** on a card keeps a chat's knowledge when you compact it, in two steps. First it saves a handoff file in a
   `claude-handoffs` folder inside the chat's project (ignored by git) and puts a prompt in the chat asking Claude to
@@ -154,6 +168,9 @@ Full notes for each version are on the [Releases](../../releases) page.
   - **Dock icon**: Code Beacon gets a Dock icon (the beacon-and-brackets icon, with running and needs-you counts) showing the running count and a red "needs you" badge. Hover the icon
     and the panel grows out of it. Click the icon once and Code Beacon remembers where it sits; Accessibility permission
     (optional, from the menu bar item) makes the tracking exact. Right-click the icon for a list of your chats; pick one to open it.
+  - **Notch island**: a black island around the notch showing how many chats are running and waiting. Hover to open the
+    full panel; move away and it closes. It also drops a short alert when a chat finishes or needs you. The CPU, memory
+    and disk dashboard can be turned off in the menu. A screen without a notch gets a small pill in the same spot.
   - **Menu bar**: hover or click the menu bar item and the panel drops down. Right-click it for the menu.
 - **Pin** (header) keeps it open: it stops an edge dock from auto-hiding, or keeps a Dock icon / menu bar pop-up up
   until you unpin it.
